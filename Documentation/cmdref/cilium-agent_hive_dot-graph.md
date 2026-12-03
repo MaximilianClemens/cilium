@@ -71,6 +71,9 @@ cilium-agent hive dot-graph [flags]
       --dns-max-ips-per-restored-rule int                         Maximum number of IPs to maintain for each restored DNS rule (default 1000)
       --dnsproxy-concurrency-processing-grace-period duration     Grace time to wait when DNS proxy concurrent limit has been reached during DNS message processing
       --dynamic-lifecycle-config string                           List of dynamic lifecycle features and their configuration including the dependencies (default "[]")
+      --egress-gateway-ha-lease-duration duration                 Duration of the leases used to elect the active node of highly available egress gateways (default 15s)
+      --egress-gateway-ha-renew-deadline duration                 Time after which the active node of a highly available egress gateway gives up if it fails to renew its lease (default 10s)
+      --egress-gateway-ha-retry-period duration                   Interval at which the nodes try to acquire or renew the lease of a highly available egress gateway (default 2s)
       --egress-gateway-policy-map-max int                         Maximum number of entries in egress gateway policy map (default 16384)
       --egress-gateway-reconciliation-trigger-interval duration   Time between triggers of egress gateway state reconciliations (default 1s)
       --enable-active-connection-tracking[=true|false]            Count open and active connections to services, grouped by zones defined in fixed-zone-mapping.
@@ -87,6 +90,7 @@ cilium-agent hive dot-graph [flags]
       --enable-dynamic-config[=true|false]                        Enables support for dynamic agent config (default true)
       --enable-dynamic-lifecycle-manager[=true|false]             Enables support for dynamic lifecycle management
       --enable-dynamic-source-lookup-nodeport[=true|false]        Enable dynamic source IP resolution for SNAT via linux's routing table. The kernel must support this feature.
+      --enable-egress-gateway-ha[=true|false]                     Enable highly available egress gateways, which elect their active node and assign the egress IP to it
       --enable-endpoint-health-checking[=true|false]              Enable connectivity health checking between virtual endpoints (default true)
       --enable-gateway-api[=true|false]                           Enables Envoy secret sync for Gateway API related TLS secrets
       --enable-gops[=true|false]                                  Enable gops server (default true)

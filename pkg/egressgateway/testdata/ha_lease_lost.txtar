@@ -1,0 +1,118 @@
+#! --enable-egress-gateway-ha --egress-gateway-ha-lease-duration=6s --egress-gateway-ha-renew-deadline=1500ms --egress-gateway-ha-retry-period=500ms --egress-gateway-reconciliation-trigger-interval=100ms
+
+# This file was not reviewed by a human before submission.
+
+hive start
+
+db/initialized
+
+# Add the local node, an endpoint and a policy with a highly available gateway.
+k8s/add ciliumnode1.yaml
+k8s/add ciliumendpoint1.yaml
+k8s/add policy1.yaml
+
+# The local node acquires the lease and becomes the active gateway.
+db/cmp --timeout=10s egress-gateways gateways.expected.active
+
+# The egress IP is assigned.
+egress/ha-addresses addresses.actual
+* cmp addresses.actual addresses.expected
+
+# The local node is not able to renew its lease anymore.
+egress/ha-lease-failures on
+
+# The local node gives up the gateway once the renew deadline has passed, which
+# is before another node is able to acquire the lease.
+db/cmp --timeout=10s egress-gateways gateways.expected.lost
+
+# The egress IP is removed.
+egress/ha-addresses addresses.actual
+* empty addresses.actual
+
+# Matching traffic is dropped.
+egress/policy-maps-dump policymap.actual
+* cmp policymap.actual policymap.expected.lost
+
+# The lease can be updated again.
+egress/ha-lease-failures off
+
+# The local node becomes the active gateway again.
+db/cmp --timeout=10s egress-gateways gateways.expected.active
+
+# The egress IP is assigned again.
+egress/ha-addresses addresses.actual
+* cmp addresses.actual addresses.expected
+
+# Matching traffic leaves through the local node with the egress IP.
+egress/policy-maps-dump policymap.actual
+* cmp policymap.actual policymap.expected.active
+
+-- gateways.expected.active --
+Policy    Index   EgressIP        Mode   ActiveNode   GatewayIP    Role      Interface       Status
+policy1   0       198.51.100.10   BGP    localnode1   172.18.0.3   active    cilium_egw_ha
+-- gateways.expected.lost --
+Policy    Index   EgressIP        Mode   ActiveNode   GatewayIP    Role      Interface       Status
+policy1   0       198.51.100.10   BGP                              standby   cilium_egw_ha   no active gateway
+-- addresses.expected --
+address=198.51.100.10 device=cilium_egw_ha
+-- policymap.expected.active --
+source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=198.51.100.10 egress_ifindex=0 gateway_ip=172.18.0.3
+-- policymap.expected.lost --
+source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=0.0.0.0 egress_ifindex=0 gateway_ip=0.0.0.0
+-- ciliumnode1.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumNode
+metadata:
+  generation: 1
+  labels:
+    egress-gateway: "true"
+  name: localnode1
+  uid: 00000000-0000-0000-0000-000000000001
+spec:
+  addresses:
+  - ip: 172.18.0.3
+    type: InternalIP
+-- policy1.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumEgressGatewayPolicy
+metadata:
+  generation: 1
+  name: policy1
+  uid: 00000000-0000-0000-0000-000000000011
+spec:
+  destinationCIDRs:
+  - 0.0.0.0/0
+  egressGateway:
+    egressIP: 198.51.100.10
+    highAvailability:
+      mode: BGP
+    nodeSelector:
+      matchLabels:
+        egress-gateway: "true"
+  selectors:
+  - podSelector:
+      matchLabels:
+        foo: bar
+-- ciliumendpoint1.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumEndpoint
+metadata:
+  generation: 1
+  labels:
+    name: client1
+    foo: bar
+  name: client1-795488bf5-2tplm
+  namespace: test1
+  uid: 7c22952d-25a0-409d-952c-60895b5c2a90
+status:
+  id: 2000
+  identity:
+    id: 1000
+    labels:
+    - k8s:foo=bar
+  networking:
+    addressing:
+    - ipv4: 10.244.3.91
+      ipv6: fd00:10:244:3::9c94
+    node: 172.18.0.5
+  state: ready

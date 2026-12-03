@@ -111,6 +111,9 @@ cilium-agent [flags]
       --dnsproxy-enable-transparent-mode[=true|false]                        Enable DNS proxy transparent mode
       --dnsproxy-socket-linger-timeout int                                   Timeout (in seconds) when closing the connection between the DNS proxy and the upstream server. If set to 0, the connection is closed immediately (with TCP RST). If set to -1, the connection is closed asynchronously in the background (default 10)
       --dynamic-lifecycle-config string                                      List of dynamic lifecycle features and their configuration including the dependencies (default "[]")
+      --egress-gateway-ha-lease-duration duration                            Duration of the leases used to elect the active node of highly available egress gateways (default 15s)
+      --egress-gateway-ha-renew-deadline duration                            Time after which the active node of a highly available egress gateway gives up if it fails to renew its lease (default 10s)
+      --egress-gateway-ha-retry-period duration                              Interval at which the nodes try to acquire or renew the lease of a highly available egress gateway (default 2s)
       --egress-gateway-policy-map-max int                                    Maximum number of entries in egress gateway policy map (default 16384)
       --egress-gateway-reconciliation-trigger-interval duration              Time between triggers of egress gateway state reconciliations (default 1s)
       --egress-masquerade-interfaces strings                                 Limit iptables-based egress masquerading to interfaces selector
@@ -134,6 +137,7 @@ cilium-agent [flags]
       --enable-dynamic-lifecycle-manager[=true|false]                        Enables support for dynamic lifecycle management
       --enable-dynamic-source-lookup-nodeport[=true|false]                   Enable dynamic source IP resolution for SNAT via linux's routing table. The kernel must support this feature.
       --enable-egress-gateway[=true|false]                                   Enable egress gateway
+      --enable-egress-gateway-ha[=true|false]                                Enable highly available egress gateways, which elect their active node and assign the egress IP to it
       --enable-encryption-strict-mode-egress[=true|false]                    Enable strict mode encryption enforcement for egress traffic
       --enable-encryption-strict-mode-ingress[=true|false]                   Enable strict mode encryption enforcement for ingress traffic
       --enable-endpoint-health-checking[=true|false]                         Enable connectivity health checking between virtual endpoints (default true)

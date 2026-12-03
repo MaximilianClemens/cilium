@@ -1,0 +1,234 @@
+#! --enable-egress-gateway-ha --egress-gateway-ha-lease-duration=6s --egress-gateway-ha-renew-deadline=1500ms --egress-gateway-ha-retry-period=500ms --egress-gateway-reconciliation-trigger-interval=100ms
+
+# This file was not reviewed by a human before submission.
+
+hive start
+
+db/initialized
+
+db/insert devices device-eth0.yaml
+
+# Add the nodes, an endpoint and a policy with a highly available gateway in BGP mode.
+k8s/add ciliumnode1.yaml ciliumnode2.yaml
+k8s/add ciliumendpoint1.yaml
+k8s/add policy1.yaml
+
+# The local node acquires the lease and becomes the active gateway.
+db/cmp --timeout=10s egress-gateways gateways.expected.1
+
+# The egress IP is assigned to the device dedicated to the egress IPs.
+egress/ha-addresses addresses.actual
+* cmp addresses.actual addresses.expected.1
+
+# Matching traffic leaves through the local node with the egress IP.
+egress/policy-maps-dump policymap.actual
+* cmp policymap.actual policymap.expected.1
+
+# The egress IP is advertised by the BGP control plane instead of being announced.
+egress/ha-announcements announcements.actual
+empty announcements.actual
+
+# The device dedicated to the egress IPs does not carry traffic: there is no
+# reverse path filter to relax.
+db/empty sysctl
+
+# Add two policies with the same node selector, one of them for IPv6 traffic, and
+# a policy which uses the egress IP of the first policy with another node selector.
+k8s/add policy2.yaml policy3.yaml policy4.yaml
+
+# The gateways with the same node selector have the same active node. The egress
+# IP can't be used by two sets of nodes at the same time.
+db/cmp --timeout=10s egress-gateways gateways.expected.2
+
+# All the egress IPs of the active node are assigned.
+egress/ha-addresses addresses.actual
+* cmp addresses.actual addresses.expected.2
+
+# Traffic matching the policy with the conflicting egress IP is dropped.
+egress/policy-maps-dump policymap.actual
+* cmp policymap.actual policymap.expected.2
+
+# Delete the first policy.
+k8s/delete policy1.yaml
+
+# The egress IP is not in conflict anymore, but none of the nodes is selected by
+# the remaining policy using it.
+db/cmp --timeout=10s egress-gateways gateways.expected.3
+
+# The egress IP of the deleted policy is removed from the local node.
+egress/ha-addresses addresses.actual
+* cmp addresses.actual addresses.expected.3
+
+-- gateways.expected.1 --
+Policy    Index   EgressIP        Mode   ActiveNode   GatewayIP    Role     Interface       Lease                                             Status
+policy1   0       198.51.100.10   BGP    localnode1   172.18.0.3   active   cilium_egw_ha   cilium-egw-ha-egress-gateway-in-true-c6eb3b2316
+-- gateways.expected.2 --
+Policy    Index   EgressIP           Mode   ActiveNode   GatewayIP    Role     Interface       Status
+policy1   0       198.51.100.10      BGP    localnode1   172.18.0.3   active   cilium_egw_ha
+policy2   0       198.51.100.11      BGP    localnode1   172.18.0.3   active   cilium_egw_ha
+policy3   0       198.51.100.10      BGP                              none                     egress IP 198.51.100.10 is already used by policy policy1 with a different node selector
+policy4   0       2001:db8:100::10   BGP    localnode1   172.18.0.3   active   cilium_egw_ha
+-- gateways.expected.3 --
+Policy    Index   EgressIP           Mode   ActiveNode   GatewayIP    Role     Interface       Status
+policy2   0       198.51.100.11      BGP    localnode1   172.18.0.3   active   cilium_egw_ha
+policy3   0       198.51.100.10      BGP                              none                     no active gateway
+policy4   0       2001:db8:100::10   BGP    localnode1   172.18.0.3   active   cilium_egw_ha
+-- addresses.expected.1 --
+address=198.51.100.10 device=cilium_egw_ha
+-- addresses.expected.2 --
+address=198.51.100.10 device=cilium_egw_ha
+address=198.51.100.11 device=cilium_egw_ha
+address=2001:db8:100::10 device=cilium_egw_ha
+-- addresses.expected.3 --
+address=198.51.100.11 device=cilium_egw_ha
+address=2001:db8:100::10 device=cilium_egw_ha
+-- policymap.expected.1 --
+source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=198.51.100.10 egress_ifindex=0 gateway_ip=172.18.0.3
+-- policymap.expected.2 --
+source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=198.51.100.10 egress_ifindex=0 gateway_ip=172.18.0.3
+source_ip=10.244.3.91 dest_cidr=192.0.2.0 egress_ip=0.0.0.0 egress_ifindex=0 gateway_ip=0.0.0.0
+source_ip=10.244.3.91 dest_cidr=203.0.113.0 egress_ip=198.51.100.11 egress_ifindex=0 gateway_ip=172.18.0.3
+source_ip=fd00:10:244:3::9c94 dest_cidr=:: egress_ip=2001:db8:100::10 egress_ifindex=0 gateway_ip=172.18.0.3
+-- ciliumnode1.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumNode
+metadata:
+  generation: 1
+  labels:
+    egress-gateway: "true"
+  name: localnode1
+  uid: 00000000-0000-0000-0000-000000000001
+spec:
+  addresses:
+  - ip: 172.18.0.3
+    type: InternalIP
+-- ciliumnode2.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumNode
+metadata:
+  generation: 1
+  labels:
+    egress-gateway: "true"
+  name: node2
+  uid: 00000000-0000-0000-0000-000000000002
+spec:
+  addresses:
+  - ip: 172.18.0.4
+    type: InternalIP
+-- policy1.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumEgressGatewayPolicy
+metadata:
+  generation: 1
+  name: policy1
+  uid: 00000000-0000-0000-0000-000000000011
+spec:
+  destinationCIDRs:
+  - 0.0.0.0/0
+  egressGateway:
+    egressIP: 198.51.100.10
+    highAvailability:
+      mode: BGP
+    nodeSelector:
+      matchLabels:
+        egress-gateway: "true"
+  selectors:
+  - podSelector:
+      matchLabels:
+        foo: bar
+-- policy2.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumEgressGatewayPolicy
+metadata:
+  generation: 1
+  name: policy2
+  uid: 00000000-0000-0000-0000-000000000012
+spec:
+  destinationCIDRs:
+  - 203.0.113.0/24
+  egressGateway:
+    egressIP: 198.51.100.11
+    highAvailability:
+      mode: BGP
+    nodeSelector:
+      matchLabels:
+        egress-gateway: "true"
+  selectors:
+  - podSelector:
+      matchLabels:
+        foo: bar
+-- policy3.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumEgressGatewayPolicy
+metadata:
+  generation: 1
+  name: policy3
+  uid: 00000000-0000-0000-0000-000000000013
+spec:
+  destinationCIDRs:
+  - 192.0.2.0/24
+  egressGateway:
+    egressIP: 198.51.100.10
+    highAvailability:
+      mode: BGP
+    nodeSelector:
+      matchLabels:
+        egress-gateway-other: "true"
+  selectors:
+  - podSelector:
+      matchLabels:
+        foo: bar
+-- policy4.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumEgressGatewayPolicy
+metadata:
+  generation: 1
+  name: policy4
+  uid: 00000000-0000-0000-0000-000000000014
+spec:
+  destinationCIDRs:
+  - ::/0
+  egressGateway:
+    egressIP: 2001:db8:100::10
+    highAvailability:
+      mode: BGP
+    nodeSelector:
+      matchLabels:
+        egress-gateway: "true"
+  selectors:
+  - podSelector:
+      matchLabels:
+        foo: bar
+-- ciliumendpoint1.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumEndpoint
+metadata:
+  generation: 1
+  labels:
+    name: client1
+    foo: bar
+  name: client1-795488bf5-2tplm
+  namespace: test1
+  uid: 7c22952d-25a0-409d-952c-60895b5c2a90
+status:
+  id: 2000
+  identity:
+    id: 1000
+    labels:
+    - k8s:foo=bar
+  networking:
+    addressing:
+    - ipv4: 10.244.3.91
+      ipv6: fd00:10:244:3::9c94
+    node: 172.18.0.5
+  state: ready
+-- device-eth0.yaml --
+index: 1
+name: eth0
+addrs:
+  - addr: 192.0.2.2
+  - addr: 2001:db8:2::2
+type: veth
+flags: 1 # admin-up
+operstatus: up
+selected: true
