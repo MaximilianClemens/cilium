@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package v2
 
 import (
@@ -19,7 +21,7 @@ const (
 // Note list of supported advertisements is not exhaustive and can be extended in the future.
 // Consumer of this API should be able to handle unknown values.
 //
-// +kubebuilder:validation:Enum=PodCIDR;CiliumPodIPPool;Service;Interface
+// +kubebuilder:validation:Enum=PodCIDR;CiliumPodIPPool;Service;Interface;EgressGateway
 type BGPAdvertisementType string
 
 const (
@@ -34,6 +36,10 @@ const (
 
 	// BGPInterfaceAdvert when configured, Cilium will advertise IPs applied on the configured local interface.
 	BGPInterfaceAdvert BGPAdvertisementType = "Interface"
+
+	// BGPEgressGatewayAdvert when configured, Cilium will advertise the egress IPs of the selected
+	// CiliumEgressGatewayPolicies to BGP peers, on the nodes that currently act as egress gateway for them.
+	BGPEgressGatewayAdvert BGPAdvertisementType = "EgressGateway"
 )
 
 // BGPServiceAddressType defines type of service address to be advertised.
@@ -128,7 +134,8 @@ type BGPAdvertisement struct {
 	Interface *BGPInterfaceOptions `json:"interface,omitempty"`
 
 	// Selector is a label selector to select objects of the type specified by AdvertisementType.
-	// For the PodCIDR AdvertisementType it is not applicable. For other advertisement types,
+	// For the PodCIDR AdvertisementType it is not applicable. For the EgressGateway AdvertisementType
+	// it selects CiliumEgressGatewayPolicy objects. For other advertisement types,
 	// if not specified, no objects of the type specified by AdvertisementType are selected for advertisement.
 	//
 	// +kubebuilder:validation:Optional

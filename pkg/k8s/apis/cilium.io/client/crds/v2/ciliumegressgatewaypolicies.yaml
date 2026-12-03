@@ -83,6 +83,65 @@ spec:
                     x-kubernetes-validations:
                     - message: egressIP must be a valid IP address
                       rule: self == '' || isIP(self)
+                  highAvailability:
+                    description: |-
+                      HighAvailability makes this egress gateway highly available.
+
+                      When set, the Cilium agents running on the nodes matching the
+                      NodeSelector field elect a single active gateway among themselves,
+                      instead of picking the first node in lexical order. The active gateway
+                      assigns the EgressIP to one of its network interfaces, announces it to
+                      the network and gives it up again as soon as it stops being the active
+                      gateway. All other nodes redirect the matching egress traffic to
+                      whichever node is currently active.
+
+                      All highly available gateways sharing the same NodeSelector fail over
+                      together and are always active on the same node.
+
+                      Requires the EgressIP field to be set and the Interface field to be
+                      unset, as well as the agents to be running with the
+                      --enable-egress-gateway-ha option.
+                    properties:
+                      interface:
+                        description: |-
+                          Interface is the network interface the egress IP is assigned to and
+                          announced on in L2 mode. When set, egress traffic leaves the gateway
+                          node through this interface, which requires a route to the
+                          destinations via this interface to exist on all candidate nodes.
+
+                          When unset, the egress IP is assigned to the interface which is
+                          connected to the network of the egress IP: the interface with the
+                          most specific route without a next hop covering the egress IP. A node
+                          without such an interface does not act as gateway. The interface used
+                          by egress traffic is chosen by the routing table of the gateway node,
+                          as it is the case for gateways that are not highly available.
+
+                          Can only be set in L2 mode.
+                        maxLength: 15
+                        type: string
+                      mode:
+                        description: |-
+                          Mode selects how the egress IP is assigned to the active gateway node
+                          and how it is announced to the network.
+
+                          "L2" assigns the egress IP to a network interface of the active
+                          gateway and announces it with gratuitous ARP (IPv4) or unsolicited
+                          neighbor advertisements (IPv6).
+
+                          "BGP" assigns the egress IP to a dummy interface managed by Cilium.
+                          The egress IP is advertised to BGP peers when the policy is selected
+                          by a CiliumBGPAdvertisement of type EgressGateway.
+                        enum:
+                        - L2
+                        - BGP
+                        type: string
+                    required:
+                    - mode
+                    type: object
+                    x-kubernetes-validations:
+                    - message: interface can only be set when mode is L2
+                      rule: self.mode == 'L2' || !has(self.interface) || self.interface.size()
+                        == 0
                   interface:
                     description: |-
                       Interface is the network interface to which the egress IP address
@@ -102,7 +161,9 @@ spec:
                       This is a label selector which selects the node that should act as
                       egress gateway for the given policy.
                       In case multiple nodes are selected, only the first one in the
-                      lexical ordering over the node names will be used.
+                      lexical ordering over the node names will be used, unless
+                      HighAvailability is set, in which case the selected nodes elect the
+                      active gateway among themselves.
                       This field follows standard label selector semantics.
                     properties:
                       matchExpressions:
@@ -160,6 +221,14 @@ spec:
                 required:
                 - nodeSelector
                 type: object
+                x-kubernetes-validations:
+                - message: highAvailability requires egressIP to be set
+                  rule: '!has(self.highAvailability) || (has(self.egressIP) && self.egressIP.size()
+                    > 0)'
+                - message: highAvailability can't be combined with interface, use
+                    highAvailability.interface instead
+                  rule: '!has(self.highAvailability) || !has(self.interface) || self.interface.size()
+                    == 0'
               egressGateways:
                 default: []
                 description: |-
@@ -196,6 +265,65 @@ spec:
                       x-kubernetes-validations:
                       - message: egressIP must be a valid IP address
                         rule: self == '' || isIP(self)
+                    highAvailability:
+                      description: |-
+                        HighAvailability makes this egress gateway highly available.
+
+                        When set, the Cilium agents running on the nodes matching the
+                        NodeSelector field elect a single active gateway among themselves,
+                        instead of picking the first node in lexical order. The active gateway
+                        assigns the EgressIP to one of its network interfaces, announces it to
+                        the network and gives it up again as soon as it stops being the active
+                        gateway. All other nodes redirect the matching egress traffic to
+                        whichever node is currently active.
+
+                        All highly available gateways sharing the same NodeSelector fail over
+                        together and are always active on the same node.
+
+                        Requires the EgressIP field to be set and the Interface field to be
+                        unset, as well as the agents to be running with the
+                        --enable-egress-gateway-ha option.
+                      properties:
+                        interface:
+                          description: |-
+                            Interface is the network interface the egress IP is assigned to and
+                            announced on in L2 mode. When set, egress traffic leaves the gateway
+                            node through this interface, which requires a route to the
+                            destinations via this interface to exist on all candidate nodes.
+
+                            When unset, the egress IP is assigned to the interface which is
+                            connected to the network of the egress IP: the interface with the
+                            most specific route without a next hop covering the egress IP. A node
+                            without such an interface does not act as gateway. The interface used
+                            by egress traffic is chosen by the routing table of the gateway node,
+                            as it is the case for gateways that are not highly available.
+
+                            Can only be set in L2 mode.
+                          maxLength: 15
+                          type: string
+                        mode:
+                          description: |-
+                            Mode selects how the egress IP is assigned to the active gateway node
+                            and how it is announced to the network.
+
+                            "L2" assigns the egress IP to a network interface of the active
+                            gateway and announces it with gratuitous ARP (IPv4) or unsolicited
+                            neighbor advertisements (IPv6).
+
+                            "BGP" assigns the egress IP to a dummy interface managed by Cilium.
+                            The egress IP is advertised to BGP peers when the policy is selected
+                            by a CiliumBGPAdvertisement of type EgressGateway.
+                          enum:
+                          - L2
+                          - BGP
+                          type: string
+                      required:
+                      - mode
+                      type: object
+                      x-kubernetes-validations:
+                      - message: interface can only be set when mode is L2
+                        rule: self.mode == 'L2' || !has(self.interface) || self.interface.size()
+                          == 0
                     interface:
                       description: |-
                         Interface is the network interface to which the egress IP address
@@ -215,7 +343,9 @@ spec:
                         This is a label selector which selects the node that should act as
                         egress gateway for the given policy.
                         In case multiple nodes are selected, only the first one in the
-                        lexical ordering over the node names will be used.
+                        lexical ordering over the node names will be used, unless
+                        HighAvailability is set, in which case the selected nodes elect the
+                        active gateway among themselves.
                         This field follows standard label selector semantics.
                       properties:
                         matchExpressions:
@@ -273,6 +403,14 @@ spec:
                   required:
                   - nodeSelector
                   type: object
+                  x-kubernetes-validations:
+                  - message: highAvailability requires egressIP to be set
+                    rule: '!has(self.highAvailability) || (has(self.egressIP) && self.egressIP.size()
+                      > 0)'
+                  - message: highAvailability can't be combined with interface, use
+                      highAvailability.interface instead
+                    rule: '!has(self.highAvailability) || !has(self.interface) ||
+                      self.interface.size() == 0'
                 maxItems: 64
                 type: array
               excludedCIDRs:
