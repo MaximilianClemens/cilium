@@ -18,7 +18,7 @@ metadata:
   {{- with .Values.commonLabels }}
   labels:
     app.kubernetes.io/part-of: cilium
-    helm.sh/chart: {{ include "cilium.chart" . }}
+    helm.sh/chart: {{ include "cilium.chart" $ }}
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
@@ -64,7 +64,7 @@ metadata:
   {{- with .Values.commonLabels }}
   labels:
     app.kubernetes.io/part-of: cilium
-    helm.sh/chart: {{ include "cilium.chart" . }}
+    helm.sh/chart: {{ include "cilium.chart" $ }}
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
@@ -103,7 +103,7 @@ metadata:
   {{- with .Values.commonLabels }}
   labels:
     app.kubernetes.io/part-of: cilium
-    helm.sh/chart: {{ include "cilium.chart" . }}
+    helm.sh/chart: {{ include "cilium.chart" $ }}
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
@@ -135,7 +135,7 @@ metadata:
   {{- with .Values.commonLabels }}
   labels:
     app.kubernetes.io/part-of: cilium
-    helm.sh/chart: {{ include "cilium.chart" . }}
+    helm.sh/chart: {{ include "cilium.chart" $ }}
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
