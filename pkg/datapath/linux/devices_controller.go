@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 //go:build linux
 
 package linux
@@ -471,16 +473,24 @@ func (dc *devicesController) processBatch(txn statedb.WriteTxn, batch map[int][]
 				}
 				addr := deviceAddressFromAddrUpdate(u)
 				i := slices.IndexFunc(d.Addrs, func(a tables.DeviceAddress) bool { return a.Addr == addr.Addr })
+				// The device is only updated if its addresses change. The
+				// kernel also sends an update when only the lifetime of an
+				// address is extended, which happens every few seconds for
+				// addresses such as the egress IPs of highly available egress
+				// gateways. Waking up the watchers of the device every time
+				// would be wasteful.
 				if u.NewAddr {
 					if i < 0 {
 						d.Addrs = append(d.Addrs, addr)
-					} else {
+						deviceUpdated = true
+					} else if d.Addrs[i] != addr {
 						d.Addrs[i] = addr
+						deviceUpdated = true
 					}
 				} else if i >= 0 {
 					d.Addrs = slices.Delete(d.Addrs, i, i+1)
+					deviceUpdated = true
 				}
-				deviceUpdated = true
 			case netlink.RouteUpdate:
 				if dc.deadLinkIndexes.Has(u.LinkIndex) {
 					// Ignore route updates for a device that has been removed
