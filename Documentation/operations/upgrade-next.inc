@@ -1,3 +1,6 @@
+..
+    This file was not reviewed by a human before submission.
+
 .. _next_release_required_changes:
 
 |NEXT_RELEASE| Upgrade Notes
@@ -84,6 +87,13 @@ Informational Notes
   link cache refreshed every 15 seconds. New interfaces get their name in
   flows right away. Once an interface is deleted, flows show its ifindex
   instead of its name right away, rather than up to 15 seconds later.
+* Deprecated IP addresses, which have a preferred lifetime of zero, are no
+  longer selected as the primary or NodePort address of a network device if
+  the device has another address of the same family.
+* The ``ValidatingAdmissionPolicy`` and ``ValidatingAdmissionPolicyBinding``
+  that restrict the names of the leases the Cilium agent can modify have been
+  renamed from ``cilium-l2announce-lease-name`` to ``cilium-agent-lease-name``.
+  They now also cover the leases of highly available egress gateways.
 
 Changes to Features
 ~~~~~~~~~~~~~~~~~~~
@@ -132,6 +142,21 @@ The following options have been introduced in this version of Cilium:
 * The ``cni.checkHostPortConflict`` Helm value (``--cni-check-host-port-conflict`` agent flag)
   controls whether Cilium checks whether a Pod HostPort conflicts with an existing
   listener in the host network namespace. Defaults to ``true``.
+* The ``--enable-egress-gateway-ha`` agent flag (Helm value
+  ``egressGateway.ha.enabled``) enables highly available egress gateways. The
+  gateway nodes of a ``CiliumEgressGatewayPolicy`` with the new
+  ``highAvailability`` field elect an active node, which assigns the egress IP
+  and announces it on the local network or with BGP. The timing of the election
+  can be changed with ``--egress-gateway-ha-lease-duration``,
+  ``--egress-gateway-ha-renew-deadline`` and ``--egress-gateway-ha-retry-period``
+  (Helm values ``egressGateway.ha.leaseDuration``,
+  ``egressGateway.ha.leaseRenewDeadline`` and
+  ``egressGateway.ha.leaseRetryPeriod``). It is disabled by default. See
+  :ref:`egress-gateway-ha`.
+* ``CiliumBGPAdvertisement`` gained the ``EgressGateway`` advertisement type,
+  which advertises the egress IPs of the selected ``CiliumEgressGatewayPolicy``
+  resources from the node that acts as gateway. See
+  :ref:`bgp-adverts-egress-gateway`.
 
 Changed Options
 ###############
