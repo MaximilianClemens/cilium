@@ -1,3 +1,4 @@
+{{- /* This file was not reviewed by a human before submission. */ -}}
 {{- if and ( or (.Values.agent) (.Values.operator.enabled) .Values.clustermesh.useAPIServer) (not .Values.preflight.enabled) }}
 {{- /*  Default values with backwards compatibility */ -}}
 {{- $defaultBpfMapDynamicSizeRatio := 0.0 -}}
@@ -1330,6 +1331,18 @@ data:
 {{- end }}
 {{- if .Values.egressGateway.maxPolicyEntries }}
   egress-gateway-policy-map-max: {{ .Values.egressGateway.maxPolicyEntries | quote }}
+{{- end }}
+{{- if and .Values.egressGateway.enabled .Values.egressGateway.ha.enabled }}
+  enable-egress-gateway-ha: "true"
+  {{- if .Values.egressGateway.ha.leaseDuration }}
+  egress-gateway-ha-lease-duration: {{ include "validateDuration" .Values.egressGateway.ha.leaseDuration | quote }}
+  {{- end }}
+  {{- if .Values.egressGateway.ha.leaseRenewDeadline }}
+  egress-gateway-ha-renew-deadline: {{ include "validateDuration" .Values.egressGateway.ha.leaseRenewDeadline | quote }}
+  {{- end }}
+  {{- if .Values.egressGateway.ha.leaseRetryPeriod }}
+  egress-gateway-ha-retry-period: {{ include "validateDuration" .Values.egressGateway.ha.leaseRetryPeriod | quote }}
+  {{- end }}
 {{- end }}
 
 {{- if hasKey .Values "vtep" }}
