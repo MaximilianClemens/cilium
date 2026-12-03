@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package reconciler
 
 import (
@@ -26,6 +28,7 @@ const (
 	InterfaceReconcilerName      = "Interface"
 	RoutePolicyReconcilerName    = "RoutePolicy"
 	UnnumberedRAReconcilerName   = "UnnumberedRA"
+	EgressGatewayReconcilerName  = "EgressGateway"
 )
 
 // Reconciler Priorities, lower number means higher priority. It is used to determine the
@@ -34,6 +37,7 @@ const (
 const (
 	NeighborReconcilerPriority       = 110 // run last to populate RIB and policies before neighbors are added so that EOR mark is correct
 	RoutePolicyReconcilerPriority    = 100 // run after config reconcilers to populate policies desired by them
+	EgressGatewayReconcilerPriority  = 60
 	PodIPPoolReconcilerPriority      = 50
 	ServiceReconcilerPriority        = 40
 	PodCIDRReconcilerPriority        = 30
@@ -83,6 +87,7 @@ var ConfigReconcilers = cell.Provide(
 	NewInterfaceReconciler,
 	NewRoutePolicyReconciler,
 	NewUnnumberedRAReconciler,
+	NewEgressGatewayReconciler,
 )
 
 // GetActiveReconcilers returns a list of reconcilers in order of priority that should be used to reconcile the BGP config.
