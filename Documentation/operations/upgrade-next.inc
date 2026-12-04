@@ -139,6 +139,10 @@ The following options have been introduced in this version of Cilium:
 * The ``cni.checkHostPortConflict`` Helm value (``--cni-check-host-port-conflict`` agent flag)
   controls whether Cilium checks whether a Pod HostPort conflicts with an existing
   listener in the host network namespace. Defaults to ``true``.
+* ``CiliumBGPAdvertisement`` gained the ``EgressGateway`` advertisement type,
+  which advertises the egress IPs of the selected ``CiliumEgressGatewayPolicy``
+  resources from the node that acts as gateway. See
+  :ref:`bgp-adverts-egress-gateway`.
 
 Changed Options
 ###############

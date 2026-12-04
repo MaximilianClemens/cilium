@@ -1,0 +1,338 @@
+#! --test-peering-ips=10.99.9.101,10.99.9.102
+
+# This file was not reviewed by a human before submission.
+
+# Tests EgressGateway advertisements: the egress IPs of the selected
+# CiliumEgressGatewayPolicies are advertised for as long as the local node is
+# their active gateway.
+
+# Start the hive
+hive start
+
+# Configure GoBGP server
+gobgp/add-server test gobgp-server.toml
+
+# Configure BGP on Cilium
+k8s/add cilium-node.yaml bgp-node-config.yaml bgp-peer-config.yaml bgp-advertisement.yaml
+
+# Wait for peering to be established
+gobgp/wait-state 10.99.9.102 ESTABLISHED
+
+# Validate that no routes are advertised yet
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-empty.expected routes.actual
+
+# Another node is the gateway of a selected policy, and the local node is the
+# gateway of a policy which is not selected.
+db/insert egress-gateways gateway-red-inactive.yaml gateway-green-active.yaml
+
+# Validate that no routes are advertised
+sleep 500ms
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-empty.expected routes.actual
+
+# The local node becomes the gateway of the selected policy.
+db/insert egress-gateways gateway-red-active.yaml
+
+# Validate that the egress IP is advertised
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-red.expected routes.actual
+
+# The local node is the gateway of a second policy with two gateways, which
+# is selected by its name.
+db/insert egress-gateways gateway-blue-active.yaml gateway-blue-second.yaml
+
+# Validate that all the egress IPs are advertised
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-red-blue.expected routes.actual
+
+# The egress IP of the first policy can't be used anymore.
+db/insert egress-gateways gateway-red-not-ready.yaml
+
+# Validate that the egress IP is withdrawn
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-blue.expected routes.actual
+
+# The egress IP of the first policy is ready again.
+db/insert egress-gateways gateway-red-active.yaml
+
+# Validate that the egress IP is advertised again
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-red-blue.expected routes.actual
+
+# The advertisement does not select the second policy anymore.
+k8s/update bgp-advertisement-red.yaml
+
+# Validate that only the egress IP of the first policy is advertised
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-red.expected routes.actual
+
+# Another node takes over the first policy.
+db/insert egress-gateways gateway-red-inactive.yaml
+
+# Validate that the egress IP is withdrawn
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-empty.expected routes.actual
+
+# The local node takes over again, then the policy is deleted.
+db/insert egress-gateways gateway-red-active.yaml
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-red.expected routes.actual
+db/delete egress-gateways gateway-red-active.yaml
+
+# Validate that the egress IP is withdrawn
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-empty.expected routes.actual
+
+# The local node is the gateway of the first policy, which is now selected
+# by a second advertisement as well.
+k8s/add bgp-advertisement-red-by-name.yaml
+db/insert egress-gateways gateway-red-active.yaml
+
+# Validate that the egress IP is advertised with the attributes of both
+# advertisements
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-red-merged.expected routes.actual
+
+# The second advertisement is removed.
+k8s/delete bgp-advertisement-red-by-name.yaml
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-red.expected routes.actual
+
+# An advertisement is added whose selector passes the validation of the API
+# server, but can't be evaluated.
+k8s/add bgp-advertisement-invalid.yaml
+
+# Another node takes over the first policy.
+db/insert egress-gateways gateway-red-inactive.yaml
+
+# Validate that the egress IP is withdrawn in spite of the invalid
+# advertisement: the other node is advertising it by now.
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-empty.expected routes.actual
+
+# The local node takes over again.
+db/insert egress-gateways gateway-red-active.yaml
+
+# Validate that the egress IP is advertised: the invalid advertisement does
+# not affect the other ones.
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-red.expected routes.actual
+
+#####
+
+-- gobgp-server.toml --
+[global.config]
+  as = 65010
+  router-id = "10.99.9.101"
+  local-address-list = ["10.99.9.101"]
+  port = 1790
+
+[[neighbors]]
+  [neighbors.config]
+    neighbor-address = "10.99.9.102"
+    peer-as = 65001
+  [neighbors.transport.config]
+    passive-mode = true
+  [[neighbors.afi-safis]]
+    [neighbors.afi-safis.config]
+      afi-safi-name = "ipv4-unicast"
+-- cilium-node.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumNode
+metadata:
+  name: test-node
+spec:
+  addresses:
+  - ip: 10.99.9.102
+    type: InternalIP
+  ipam:
+    podCIDRs:
+    - 10.244.1.0/24
+
+-- bgp-node-config.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumBGPNodeConfig
+metadata:
+  name: test-node
+spec:
+  bgpInstances:
+  - localASN: 65001
+    name: tor-65001
+    peers:
+    - name: gobgp-peer-1
+      peerASN: 65010
+      peerAddress: 10.99.9.101
+      localAddress: 10.99.9.102
+      peerConfigRef:
+        name: gobgp-peer-config
+
+-- bgp-peer-config.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumBGPPeerConfig
+metadata:
+  name: gobgp-peer-config
+spec:
+  transport:
+    peerPort: 1790
+  timers:
+    connectRetryTimeSeconds: 1
+  families:
+  - afi: ipv4
+    safi: unicast
+    advertisements:
+      matchLabels:
+        advertise: egress
+
+-- bgp-advertisement.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumBGPAdvertisement
+metadata:
+  name: egress-gateways
+  labels:
+    advertise: egress
+spec:
+  advertisements:
+  - advertisementType: EgressGateway
+    selector:
+      matchLabels:
+        egress: red
+    attributes:
+      communities:
+        standard: [ "65001:100" ]
+  - advertisementType: EgressGateway
+    selector:
+      matchLabels:
+        io.cilium.egressgatewaypolicy.name: blue
+    attributes:
+      communities:
+        standard: [ "65001:200" ]
+
+-- bgp-advertisement-red.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumBGPAdvertisement
+metadata:
+  name: egress-gateways
+  labels:
+    advertise: egress
+spec:
+  advertisements:
+  - advertisementType: EgressGateway
+    selector:
+      matchLabels:
+        egress: red
+    attributes:
+      communities:
+        standard: [ "65001:100" ]
+
+-- bgp-advertisement-red-by-name.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumBGPAdvertisement
+metadata:
+  name: egress-gateways-by-name
+  labels:
+    advertise: egress
+spec:
+  advertisements:
+  - advertisementType: EgressGateway
+    selector:
+      matchLabels:
+        io.cilium.egressgatewaypolicy.name: red
+    attributes:
+      communities:
+        standard: [ "65001:300" ]
+
+-- bgp-advertisement-invalid.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumBGPAdvertisement
+metadata:
+  name: egress-gateways-invalid
+  labels:
+    advertise: egress
+spec:
+  advertisements:
+  - advertisementType: EgressGateway
+    selector:
+      matchExpressions:
+      - key: egress
+        operator: In
+        values: []
+
+-- gateway-red-inactive.yaml --
+policyname: red
+index: 0
+policylabels:
+  egress: red
+egressip: 192.0.2.10
+activenode: other-node
+gatewayip: 10.99.9.103
+role: none
+
+-- gateway-red-active.yaml --
+policyname: red
+index: 0
+policylabels:
+  egress: red
+egressip: 192.0.2.10
+activenode: test-node
+gatewayip: 10.99.9.102
+role: active
+interface: eth0
+
+-- gateway-red-not-ready.yaml --
+policyname: red
+index: 0
+policylabels:
+  egress: red
+egressip: 192.0.2.10
+activenode: test-node
+gatewayip: 10.99.9.102
+role: active
+status: failed to retrieve IPv4 address for egress interface
+
+-- gateway-green-active.yaml --
+policyname: green
+index: 0
+policylabels:
+  egress: green
+egressip: 192.0.2.30
+activenode: test-node
+gatewayip: 10.99.9.102
+role: active
+interface: eth0
+
+-- gateway-blue-active.yaml --
+policyname: blue
+index: 0
+egressip: 192.0.2.20
+activenode: test-node
+gatewayip: 10.99.9.102
+role: active
+interface: eth0
+
+-- gateway-blue-second.yaml --
+policyname: blue
+index: 1
+egressip: 192.0.2.21
+activenode: test-node
+gatewayip: 10.99.9.102
+role: active
+interface: eth0
+
+-- gobgp-routes-empty.expected --
+Prefix   NextHop   Attrs
+-- gobgp-routes-red.expected --
+Prefix          NextHop       Attrs
+192.0.2.10/32   10.99.9.102   [{Origin: i} {AsPath: 65001} {Nexthop: 10.99.9.102} {Communities: 65001:100}]
+-- gobgp-routes-red-merged.expected --
+Prefix          NextHop       Attrs
+192.0.2.10/32   10.99.9.102   [{Origin: i} {AsPath: 65001} {Nexthop: 10.99.9.102} {Communities: 65001:100, 65001:300}]
+-- gobgp-routes-blue.expected --
+Prefix          NextHop       Attrs
+192.0.2.20/32   10.99.9.102   [{Origin: i} {AsPath: 65001} {Nexthop: 10.99.9.102} {Communities: 65001:200}]
+192.0.2.21/32   10.99.9.102   [{Origin: i} {AsPath: 65001} {Nexthop: 10.99.9.102} {Communities: 65001:200}]
+-- gobgp-routes-red-blue.expected --
+Prefix          NextHop       Attrs
+192.0.2.10/32   10.99.9.102   [{Origin: i} {AsPath: 65001} {Nexthop: 10.99.9.102} {Communities: 65001:100}]
+192.0.2.20/32   10.99.9.102   [{Origin: i} {AsPath: 65001} {Nexthop: 10.99.9.102} {Communities: 65001:200}]
+192.0.2.21/32   10.99.9.102   [{Origin: i} {AsPath: 65001} {Nexthop: 10.99.9.102} {Communities: 65001:200}]
