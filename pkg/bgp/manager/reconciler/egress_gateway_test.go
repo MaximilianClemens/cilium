@@ -125,6 +125,15 @@ func egressGatewayRow(policy string, index int, labels map[string]string, egress
 	}
 }
 
+// haEgressGatewayRow returns a row of the egress gateways table for an
+// operational, highly available gateway of the given policy.
+func haEgressGatewayRow(policy string, index int, labels map[string]string, egressIP netip.Addr, mode v2.EgressGatewayHAMode, role egwTables.GatewayRole) *egwTables.Gateway {
+	gw := egressGatewayRow(policy, index, labels, egressIP, role)
+	gw.Mode = string(mode)
+	gw.Lease = "cilium-egw-ha-egress-gateway-in-true-c6eb3b2316"
+	return gw
+}
+
 // egressGatewayRoutePolicy returns the route policy expected for the given
 // peer, policy and egress IPs. All the egress IPs must be of the same address
 // family.
@@ -395,6 +404,29 @@ func Test_EgressGatewayAdvertisements(t *testing.T) {
 			},
 		},
 		{
+			name:       "gateways are advertised whether they are highly available or not",
+			peers:      []v2.CiliumBGPNodePeer{redPeer65001},
+			peerConfig: []*v2.CiliumBGPPeerConfig{redPeerConfig},
+			advertisements: []*v2.CiliumBGPAdvertisement{
+				redEgressGatewayAdvert(&redEgressLabelSelector),
+			},
+			gateways: []*egwTables.Gateway{
+				egressGatewayRow(redEgressPolicyName, 0, redEgressPolicyLabels, redEgressIPv4, egwTables.GatewayRoleActive),
+				haEgressGatewayRow(redEgressPolicyName, 1, redEgressPolicyLabels, redEgressIP2v4, v2.EgressGatewayHAModeBGP, egwTables.GatewayRoleActive),
+			},
+			expectedPolicyAFPaths: map[resource.Key]map[types.Family]map[string]struct{}{
+				redEgressPolicyKey: {
+					ipv4Unicast: {
+						prefix(redEgressIPv4):  struct{}{},
+						prefix(redEgressIP2v4): struct{}{},
+					},
+				},
+			},
+			expectedRPs: []*bgpTables.DesiredRoutePolicy{
+				egressGatewayRoutePolicy(redPeer65001, redEgressPolicyName, "65000:400", redEgressIPv4, redEgressIP2v4),
+			},
+		},
+		{
 			name:       "local node is not the active gateway",
 			peers:      []v2.CiliumBGPNodePeer{redPeer65001},
 			peerConfig: []*v2.CiliumBGPPeerConfig{redPeerConfig},
@@ -403,6 +435,7 @@ func Test_EgressGatewayAdvertisements(t *testing.T) {
 			},
 			gateways: []*egwTables.Gateway{
 				egressGatewayRow(redEgressPolicyName, 0, redEgressPolicyLabels, redEgressIPv4, egwTables.GatewayRoleNone),
+				haEgressGatewayRow(redEgressPolicyName, 1, redEgressPolicyLabels, redEgressIP2v4, v2.EgressGatewayHAModeBGP, egwTables.GatewayRoleStandby),
 			},
 			expectedPolicyAFPaths: map[resource.Key]map[types.Family]map[string]struct{}{},
 			expectedRPs:           nil,
