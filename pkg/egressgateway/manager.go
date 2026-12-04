@@ -165,6 +165,10 @@ type Manager struct {
 	// gatewayTable exposes the state of the gateways of all the policies.
 	gatewayTable statedb.RWTable[*egwTables.Gateway]
 
+	// gatewayTableInitialized marks the gateway table as initialized. It is
+	// nil once the table has been initialized.
+	gatewayTableInitialized func(statedb.WriteTxn)
+
 	// localNodeName is the name of the local node. The name set through
 	// the node package is used when empty.
 	localNodeName string
@@ -269,6 +273,14 @@ func newEgressGatewayManager(p Params) (*Manager, error) {
 		return nil, err
 	}
 	manager.ha = ha
+
+	if manager.gatewayTable != nil {
+		// The readers of the table can tell a node without any gateway from a
+		// node which does not know its gateways yet.
+		txn := manager.db.WriteTxn(manager.gatewayTable)
+		manager.gatewayTableInitialized = manager.gatewayTable.RegisterInitializer(txn, "egress-gateway-manager")
+		txn.Commit()
+	}
 
 	t, err := trigger.NewTrigger(trigger.Parameters{
 		Name:        "egress_gateway_reconciliation",
@@ -461,6 +473,12 @@ func (manager *Manager) processEvents(ctx context.Context) {
 					"Check that the agent is allowed to list and watch leases in its namespace.",
 					logfields.K8sNamespace, manager.ha.namespace,
 				)
+
+				// The readers of the gateway table must not wait any longer
+				// for gateways which may never show up.
+				manager.Lock()
+				manager.initializeGatewayTableLocked()
+				manager.Unlock()
 			}
 		}
 	}
@@ -974,6 +992,14 @@ func (manager *Manager) updateGatewayTableLocked() {
 	defer txn.Abort()
 
 	changed := false
+
+	// The first update initializes the table.
+	if manager.gatewayTableInitialized != nil {
+		manager.gatewayTableInitialized(txn)
+		manager.gatewayTableInitialized = nil
+		changed = true
+	}
+
 	for gw := range manager.gatewayTable.All(txn) {
 		key := egwTables.GatewayKey{PolicyName: gw.PolicyName, Index: gw.Index}
 		want, ok := desired[key]
@@ -993,4 +1019,17 @@ func (manager *Manager) updateGatewayTableLocked() {
 	if changed {
 		txn.Commit()
 	}
+}
+
+// initializeGatewayTableLocked marks the gateway table as initialized without
+// waiting for its first update.
+func (manager *Manager) initializeGatewayTableLocked() {
+	if manager.gatewayTableInitialized == nil {
+		return
+	}
+
+	txn := manager.db.WriteTxn(manager.gatewayTable)
+	manager.gatewayTableInitialized(txn)
+	manager.gatewayTableInitialized = nil
+	txn.Commit()
 }
