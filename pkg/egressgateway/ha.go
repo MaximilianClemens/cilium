@@ -10,19 +10,25 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
 	"sync"
 
+	"github.com/cilium/statedb"
 	"github.com/spf13/pflag"
+	"github.com/vishvananda/netlink"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/leaderelection"
 
+	"github.com/cilium/cilium/pkg/datapath/gneigh"
+	"github.com/cilium/cilium/pkg/datapath/tables"
 	"github.com/cilium/cilium/pkg/defaults"
 	egwTables "github.com/cilium/cilium/pkg/egressgateway/tables"
 	v2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
@@ -80,6 +86,10 @@ const (
 	// address: the kernel only takes whole seconds, the remainder is lost.
 	haAddressLifetimeGranularity = time.Second
 
+	// haDeviceObserverInterval is the minimum interval between two checks
+	// for relevant changes of the local devices and routes.
+	haDeviceObserverInterval = 200 * time.Millisecond
+
 	// haLeaseGCInterval is the minimum interval at which the leases which
 	// are not used by any policy anymore are deleted.
 	haLeaseGCInterval = 10 * time.Minute
@@ -87,6 +97,24 @@ const (
 	// haLeaseSyncWarningInterval is the time after which a warning is logged
 	// if the leases could not be listed.
 	haLeaseSyncWarningInterval = 30 * time.Second
+
+	// haDeferReleasedRetries and haDeferExpiredRetries are the numbers of
+	// retry periods by which a node which is not able to assign all the
+	// egress IPs of a group defers the acquisition of a lease which has been
+	// released, or has never existed, and of one which has expired.
+	//
+	// The other nodes try to acquire the lease at intervals of up to 2.2
+	// retry periods. They notice a lease which has been released on their
+	// next attempt. They may only notice on the one after the next that a
+	// lease has expired, as their view of the lease is as old as their
+	// previous attempt.
+	haDeferReleasedRetries = 3
+	haDeferExpiredRetries  = 5
+)
+
+var (
+	linkOperStateUp      = netlink.LinkOperState(netlink.OperUp).String()
+	linkOperStateUnknown = netlink.LinkOperState(netlink.OperUnknown).String()
 )
 
 // HAConfig is the configuration of the highly available egress gateways.
@@ -166,6 +194,10 @@ type haGatewayConfig struct {
 	// mode is how the egress IP is assigned and announced.
 	mode v2.EgressGatewayHAMode
 
+	// iface is the name of the interface the egress IP has to be assigned
+	// to. It is optional and only used in L2 mode.
+	iface string
+
 	// group is the canonical form of the node selector of the gateway. All
 	// the gateways with the same group elect their active node together.
 	group string
@@ -181,19 +213,26 @@ func parseHAGatewayConfig(egressGateway *v2.EgressGateway) (*haGatewayConfig, er
 	}
 
 	if egressGateway.Interface != "" {
-		return nil, fmt.Errorf("highly available gateways can't specify an interface")
+		return nil, fmt.Errorf("highly available gateways can't specify an interface, use highAvailability.interface instead")
 	}
 
 	if egressGateway.EgressIP == "" {
 		return nil, fmt.Errorf("highly available gateways must specify an egress IP")
 	}
 
-	if ha.Mode != v2.EgressGatewayHAModeBGP {
+	switch ha.Mode {
+	case v2.EgressGatewayHAModeL2:
+	case v2.EgressGatewayHAModeBGP:
+		if ha.Interface != "" {
+			return nil, fmt.Errorf("highAvailability.interface can only be set in %s mode", v2.EgressGatewayHAModeL2)
+		}
+	default:
 		return nil, fmt.Errorf("unknown high availability mode %q", ha.Mode)
 	}
 
 	return &haGatewayConfig{
 		mode:  ha.Mode,
+		iface: ha.Interface,
 		group: haGroupKey(egressGateway.NodeSelector),
 	}, nil
 }
@@ -266,19 +305,25 @@ type haEntry struct {
 
 	egressIP netip.Addr
 	mode     v2.EgressGatewayHAMode
+	iface    string
 
 	// conflict is set when the entry can't be served because its egress IP
 	// is used by another group.
 	conflict string
+
+	// overridden is true if the settings of the entry are not used, because
+	// they differ from the ones of an older policy sharing the egress IP.
+	overridden bool
 }
 
 // haAddress is an egress IP of a group, together with the way it has to be
 // assigned on the active node.
 type haAddress struct {
-	addr netip.Addr
-	mode v2.EgressGatewayHAMode
+	addr  netip.Addr
+	mode  v2.EgressGatewayHAMode
+	iface string
 
-	// owner is the oldest gateway using the address.
+	// owner is the gateway that defines how the address is assigned.
 	owner haEntryKey
 
 	// ifName and ifIndex identify the device of the local node the address
@@ -290,8 +335,21 @@ type haAddress struct {
 	// node.
 	ifErr string
 
+	// ifFailed is true if the device the address has to be assigned to is
+	// known, but can't be used. The local node then stays out of the
+	// election, see resolveCandidacyLocked.
+	ifFailed bool
+
 	// bindErr is the error of the last attempt to assign the address.
 	bindErr string
+}
+
+// haAssignableKey identifies an egress IP together with the way it is
+// assigned.
+type haAssignableKey struct {
+	addr  netip.Addr
+	mode  v2.EgressGatewayHAMode
+	iface string
 }
 
 // haAddressOwner is the group an egress IP belongs to.
@@ -333,6 +391,16 @@ type haGroup struct {
 	// candidate is true if the local node is able to act as gateway.
 	candidate bool
 
+	// degraded is true if the local node is a candidate which is not able to
+	// assign all the egress IPs of the group. It defers to the nodes which
+	// are, see haLeaseLock.
+	degraded bool
+
+	// lost is true if the local node has been able to assign an egress IP of
+	// the group which it is not able to assign anymore. It gives up the
+	// group for a node which is able to take over all the egress IPs.
+	lost bool
+
 	// status describes why the local node is not a candidate, or why no
 	// gateway is active.
 	status string
@@ -354,7 +422,7 @@ type haDeletedLease struct {
 
 // haManager implements highly available egress gateways. The nodes selected
 // by a gateway elect an active node using a lease. The active node assigns
-// the egress IPs to one of its devices.
+// the egress IPs to one of its devices and announces them.
 //
 // All fields are protected by the mutex of the Manager, unless noted
 // otherwise.
@@ -370,7 +438,9 @@ type haManager struct {
 	namespace   string
 	clientset   k8sClient.Clientset
 	leaseEvents resource.Resource[*coordinationv1.Lease]
+	routeTable  statedb.Table[*tables.Route]
 	addressOps  haAddressOps
+	announcer   gneigh.Sender
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -405,6 +475,11 @@ type haManager struct {
 	// egress IPs moving from one group to another.
 	owners map[netip.Addr]haAddressOwner
 
+	// assignable are the egress IPs the local node has been able to assign
+	// as of the last reconciliation, in order to notice the ones it is not
+	// able to assign anymore.
+	assignable map[haAssignableKey]struct{}
+
 	// unremoved are the points in time until which an egress IP that could
 	// not be removed from the local node may stay assigned, indexed by the
 	// name of the lease it has been assigned under.
@@ -436,6 +511,10 @@ func newHAManager(p Params, manager *Manager) (*haManager, error) {
 		return nil, fmt.Errorf("--%s requires Kubernetes to be enabled", EnableEgressGatewayHA)
 	}
 
+	if p.RouteTable == nil {
+		return nil, errors.New("highly available egress gateways require the routes table")
+	}
+
 	addressOps := p.HAAddressOps
 	if addressOps == nil {
 		addressOps = &netlinkAddressOps{}
@@ -450,7 +529,9 @@ func newHAManager(p Params, manager *Manager) (*haManager, error) {
 		namespace:             p.DaemonConfig.K8sNamespace,
 		clientset:             p.Clientset,
 		leaseEvents:           p.Leases,
+		routeTable:            p.RouteTable,
 		addressOps:            addressOps,
+		announcer:             p.GNeighSender,
 		ctx:                   ctx,
 		cancel:                cancel,
 		leases:                make(map[string]haLease),
@@ -461,6 +542,7 @@ func newHAManager(p Params, manager *Manager) (*haManager, error) {
 		draining:              make(map[string]<-chan struct{}),
 		bindings:              make(map[netip.Addr]*haBinding),
 		owners:                make(map[netip.Addr]haAddressOwner),
+		assignable:            make(map[haAssignableKey]struct{}),
 		unremoved:             make(map[string]time.Time),
 		bindErrs:              make(map[netip.Addr]string),
 	}, nil
@@ -468,6 +550,9 @@ func newHAManager(p Params, manager *Manager) (*haManager, error) {
 
 // start runs the background tasks.
 func (ha *haManager) start() {
+	ha.wg.Go(func() {
+		ha.observeDevices(ha.ctx)
+	})
 	ha.wg.Go(func() {
 		ha.collectLeases(ha.ctx)
 	})
@@ -535,6 +620,39 @@ func (ha *haManager) handleLeaseEvent(event resource.Event[*coordinationv1.Lease
 
 	m.setEventBitmap(eventUpdateHA)
 	m.reconciliationTrigger.TriggerWithReason("egress gateway lease updated")
+}
+
+// observeDevices triggers a reconciliation when a change of the local devices
+// or routes affects the way egress IPs are assigned.
+func (ha *haManager) observeDevices(ctx context.Context) {
+	m := ha.manager
+
+	for {
+		txn := m.db.ReadTxn()
+		_, devicesWatch := m.deviceTable.AllWatch(txn)
+		_, routesWatch := ha.routeTable.AllWatch(txn)
+
+		m.Lock()
+		if m.allCachesSynced && ha.interfacesChangedLocked(txn) {
+			m.setEventBitmap(eventUpdateHA)
+			m.reconciliationTrigger.TriggerWithReason("egress gateway devices updated")
+		}
+		m.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-devicesWatch:
+		case <-routesWatch:
+		}
+
+		// Devices and routes are often updated in bursts.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(haDeviceObserverInterval):
+		}
+	}
 }
 
 // collectLeases periodically deletes the leases which do not belong to any
@@ -628,11 +746,12 @@ func (m *Manager) nodeByNameLocked(name string) *nodeTypes.Node {
 }
 
 // reconcileLocked recomputes the state of the highly available gateways from
-// the policies, the nodes and the leases. It starts and stops the elections
-// the local node takes part in, and assigns the egress IPs of the gateways the
-// local node is active for.
+// the policies, the nodes, the leases and the devices of the local node. It
+// starts and stops the elections the local node takes part in, and assigns
+// the egress IPs of the gateways the local node is active for.
 func (ha *haManager) reconcileLocked() {
 	m := ha.manager
+	txn := m.db.ReadTxn()
 	localNode := m.localNodeLocked()
 
 	// The device holding the egress IPs in BGP mode is shared by all the
@@ -643,10 +762,11 @@ func (ha *haManager) reconcileLocked() {
 	for _, g := range ha.groups {
 		g.selected = localNode != nil && nodeMatches(g.selector, localNode)
 		if g.selected {
-			ha.resolveInterfacesLocked(g, bgpDevice)
+			ha.resolveInterfacesLocked(txn, g, bgpDevice)
 		}
 		ha.resolveCandidacyLocked(g, localNode)
 	}
+	ha.trackAssignableLocked()
 
 	for name, deleted := range ha.deletedLeases {
 		if time.Since(deleted.at) >= ha.config.EgressGatewayHALeaseDuration {
@@ -709,6 +829,7 @@ func (ha *haManager) buildGroupsLocked() {
 				group:    g,
 				egressIP: gc.egressIP,
 				mode:     gc.ha.mode,
+				iface:    gc.ha.iface,
 			}
 			g.entries = append(g.entries, e)
 			entries[e.key] = e
@@ -723,20 +844,36 @@ func (ha *haManager) buildGroupsLocked() {
 				g.addrs[e.egressIP] = &haAddress{
 					addr:  e.egressIP,
 					mode:  e.mode,
+					iface: e.iface,
 					owner: e.key,
 				}
 				continue
 			}
 
+			addr := owner.addrs[e.egressIP]
 			if owner != g {
 				e.conflict = fmt.Sprintf("egress IP %s is already used by policy %s with a different node selector",
-					e.egressIP, owner.addrs[e.egressIP].owner.policy.Name)
+					e.egressIP, addr.owner.policy.Name)
 				if prev == nil || prev.conflict != e.conflict {
 					ha.logger.Warn("Ignoring highly available egress gateway: "+
 						"its egress IP is used by an older policy with a different node selector",
 						logfields.CiliumEgressGatewayPolicyName, e.key.policy.Name,
 						logfields.EgressIP, e.egressIP,
 						logfields.Reason, e.conflict,
+					)
+				}
+				continue
+			}
+
+			if addr.mode != e.mode || addr.iface != e.iface {
+				e.overridden = true
+				if prev == nil || !prev.overridden {
+					ha.logger.Warn("Highly available egress gateways sharing an egress IP have different settings, "+
+						"the ones of the oldest policy are used",
+						logfields.CiliumEgressGatewayPolicyName, e.key.policy.Name,
+						logfields.EgressIP, e.egressIP,
+						logfields.Mode, addr.mode,
+						logfields.Interface, addr.iface,
 					)
 				}
 			}
@@ -815,13 +952,21 @@ func (ha *haManager) bindNotBeforeLocked(ip netip.Addr, e *haElector) time.Time 
 	return notBefore
 }
 
-// resolveInterfacesLocked finds the device of the local node the egress IPs
+// resolveInterfacesLocked finds the devices of the local node the egress IPs
 // of the group have to be assigned to. bgpDevice returns the device used in
 // BGP mode.
-func (ha *haManager) resolveInterfacesLocked(g *haGroup, bgpDevice func() (int, string)) {
+func (ha *haManager) resolveInterfacesLocked(txn statedb.ReadTxn, g *haGroup, bgpDevice func() (int, string)) {
 	for _, addr := range g.addrs {
-		addr.ifName = defaults.EgressGatewayHADevice
-		addr.ifIndex, addr.ifErr = bgpDevice()
+		switch addr.mode {
+		case v2.EgressGatewayHAModeL2:
+			addr.ifName, addr.ifIndex, addr.ifErr = ha.resolveL2Interface(txn, addr.addr, addr.iface)
+			// The device is known, but it is down.
+			addr.ifFailed = addr.ifErr != "" && addr.ifIndex != 0
+		case v2.EgressGatewayHAModeBGP:
+			addr.ifName = defaults.EgressGatewayHADevice
+			addr.ifIndex, addr.ifErr = bgpDevice()
+			addr.ifFailed = addr.ifErr != ""
+		}
 	}
 }
 
@@ -851,10 +996,110 @@ func (ha *haManager) ensureBGPDeviceLocked() (int, string) {
 	return ifIndex, ""
 }
 
+// resolveL2Interface returns the device an egress IP has to be assigned to in
+// L2 mode. The returned string describes why the device can't be used, it is
+// empty otherwise.
+func (ha *haManager) resolveL2Interface(txn statedb.ReadTxn, ip netip.Addr, iface string) (string, int, string) {
+	var dev *tables.Device
+	if iface != "" {
+		var found bool
+		dev, _, found = ha.manager.deviceTable.Get(txn, tables.DeviceByName(iface))
+		if !found {
+			return "", 0, fmt.Sprintf("interface %s not found", iface)
+		}
+	} else {
+		dev = ha.findOnLinkDevice(txn, ip)
+		if dev == nil {
+			return "", 0, fmt.Sprintf("no interface connected to the network of %s found, set highAvailability.interface", ip)
+		}
+	}
+
+	if dev.Flags&net.FlagUp == 0 || (dev.OperStatus != linkOperStateUp && dev.OperStatus != linkOperStateUnknown) {
+		return dev.Name, dev.Index, fmt.Sprintf("interface %s is down", dev.Name)
+	}
+
+	return dev.Name, dev.Index, ""
+}
+
+// findOnLinkDevice returns the device through which the given IP is directly
+// reachable according to the main routing table: the device of the most
+// specific route without a gateway which covers the IP.
+//
+// Routes with a gateway are not considered, not even the default route as a
+// last resort: neighbors can't be told about an address of a network behind a
+// router. In particular, the egress IP must not move to another device when
+// the device connected to its network loses its routes, for instance because
+// it has been brought down. The local node has to leave the gateway to
+// another node instead.
+func (ha *haManager) findOnLinkDevice(txn statedb.ReadTxn, ip netip.Addr) *tables.Device {
+	var (
+		best    *tables.Route
+		bestDev *tables.Device
+	)
+
+	better := func(r, best *tables.Route) bool {
+		switch {
+		case best == nil:
+			return true
+		case r.Dst.Bits() != best.Dst.Bits():
+			return r.Dst.Bits() > best.Dst.Bits()
+		case r.Priority != best.Priority:
+			return r.Priority < best.Priority
+		default:
+			return r.LinkIndex < best.LinkIndex
+		}
+	}
+
+	for r := range ha.routeTable.Prefix(txn, tables.RouteByID(tables.RouteID{Table: tables.RT_TABLE_MAIN})) {
+		// A route without a gateway: the destinations are neighbors on the
+		// network the device is connected to.
+		if r.LinkIndex == 0 || r.Type != tables.RTN_UNICAST || r.Gw.IsValid() || !r.Dst.IsValid() ||
+			r.Dst.Addr().Is4() != ip.Is4() || !r.Dst.Contains(ip) {
+			continue
+		}
+
+		dev, _, found := ha.manager.deviceTable.Get(txn, tables.DeviceByIndex(r.LinkIndex))
+		if !found || dev.Name == defaults.EgressGatewayHADevice {
+			continue
+		}
+
+		if better(r, best) {
+			best, bestDev = r, dev
+		}
+	}
+
+	return bestDev
+}
+
+// interfacesChangedLocked returns true if the devices the egress IPs have to
+// be assigned to are not the ones found by the last reconciliation anymore.
+func (ha *haManager) interfacesChangedLocked(txn statedb.ReadTxn) bool {
+	for _, g := range ha.groups {
+		if !g.selected {
+			continue
+		}
+		for _, addr := range g.addrs {
+			// The device used in BGP mode is set up by the agent itself, on
+			// every reconciliation.
+			if addr.mode != v2.EgressGatewayHAModeL2 {
+				continue
+			}
+
+			ifName, ifIndex, ifErr := ha.resolveL2Interface(txn, addr.addr, addr.iface)
+			if ifName != addr.ifName || ifIndex != addr.ifIndex || ifErr != addr.ifErr {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // resolveCandidacyLocked determines if the local node is able to act as
 // gateway for the group.
 func (ha *haManager) resolveCandidacyLocked(g *haGroup, localNode *nodeTypes.Node) {
 	g.candidate = false
+	g.degraded = false
 	g.status = ""
 
 	if !g.selected {
@@ -866,23 +1111,83 @@ func (ha *haManager) resolveCandidacyLocked(g *haGroup, localNode *nodeTypes.Nod
 		return
 	}
 
-	// There is nothing to elect a node for if all the egress IPs of the
-	// gateways belong to other groups.
-	if len(g.addrs) == 0 {
-		return
-	}
-
-	// All the egress IPs of a group are served by the same node. A node which
-	// is not able to assign one of them stays out of the election: the group
-	// is left to a node which is able to serve all the egress IPs.
+	// All the egress IPs of a group are served by the same node. A node
+	// whose device for one of them is down, or which is not able to set up
+	// the device used in BGP mode, stays out of the election: the group is
+	// left to a node which is able to serve all the egress IPs.
+	//
+	// An egress IP the local node has no device for is another matter: this
+	// may well be the case on all the nodes, for instance because the egress
+	// IP does not belong to any of the networks the nodes are connected to.
+	// Such an egress IP is not served, but it must not take down the other
+	// gateways of the group. The local node hence only stays out of the
+	// election if it is not able to assign any of the egress IPs. Otherwise
+	// it is degraded: it leaves the group to the nodes which are able to
+	// assign all the egress IPs, if there are any. See haLeaseLock and
+	// trackAssignableLocked.
+	var assignable int
+	var unassignable string
 	for _, ip := range slices.SortedFunc(maps.Keys(g.addrs), netip.Addr.Compare) {
-		if addr := g.addrs[ip]; addr.ifErr != "" {
+		switch addr := g.addrs[ip]; {
+		case addr.ifErr == "":
+			assignable++
+		case addr.ifFailed:
 			g.status = addr.ifErr
 			return
+		case unassignable == "":
+			unassignable = addr.ifErr
 		}
 	}
 
+	if assignable == 0 {
+		g.status = unassignable
+		return
+	}
+
 	g.candidate = true
+	g.degraded = assignable < len(g.addrs)
+}
+
+// trackAssignableLocked notices the egress IPs which the local node has been
+// able to assign, and which it is not able to assign anymore: their device is
+// gone, for instance, or the local node has lost its route to their network.
+//
+// A node which can't assign an egress IP it never could assign keeps the
+// gateways it is active for, as this may well be the case on all the nodes. A
+// node which loses an egress IP gives up its group, as another node may still
+// be able to assign all of them: reconcileElectorsLocked starts the election
+// over, and the local node defers to the other nodes from then on.
+func (ha *haManager) trackAssignableLocked() {
+	assignable := make(map[haAssignableKey]struct{})
+
+	for _, g := range ha.groups {
+		g.lost = false
+		if !g.selected {
+			continue
+		}
+
+		for _, ip := range slices.SortedFunc(maps.Keys(g.addrs), netip.Addr.Compare) {
+			addr := g.addrs[ip]
+			key := haAssignableKey{addr: addr.addr, mode: addr.mode, iface: addr.iface}
+			if addr.ifErr == "" {
+				assignable[key] = struct{}{}
+				continue
+			}
+
+			if _, ok := ha.assignable[key]; !ok {
+				continue
+			}
+
+			g.lost = true
+			ha.logger.Warn("Local node is not able to assign the egress IP of a highly available egress gateway anymore",
+				logfields.EgressIP, addr.addr,
+				logfields.Reason, addr.ifErr,
+				logfields.Name, g.leaseName,
+			)
+		}
+	}
+
+	ha.assignable = assignable
 }
 
 // reconcileElectorsLocked starts the elections the local node is a candidate
@@ -896,8 +1201,19 @@ func (ha *haManager) reconcileElectorsLocked() {
 	}
 
 	for leaseName, e := range ha.electors {
-		if _, ok := wanted[leaseName]; !ok {
+		g, ok := wanted[leaseName]
+		switch {
+		case !ok:
 			ha.logger.Info("Local node is not a candidate for highly available egress gateway anymore",
+				logfields.Name, leaseName,
+			)
+			ha.stopElectorLocked(e)
+		case g.lost:
+			// The election is started over: the lease is released if the
+			// local node holds it, and the local node only acquires it again
+			// if no other node does.
+			ha.logger.Info("Local node leaves highly available egress gateway to the nodes "+
+				"which are able to assign all its egress IPs",
 				logfields.Name, leaseName,
 			)
 			ha.stopElectorLocked(e)
@@ -914,7 +1230,7 @@ func (ha *haManager) reconcileElectorsLocked() {
 				logfields.Name, leaseName,
 				logfields.Selector, g.key,
 			)
-			ha.startElectorLocked(leaseName)
+			ha.startElectorLocked(g)
 		}
 	}
 }
@@ -1017,6 +1333,8 @@ func (ha *haManager) gatewayStateLocked(key haEntryKey) gatewayState {
 // available gateway of a policy. The second return value is false if there
 // is no active gateway.
 func (ha *haManager) gatewayConfigLocked(config *PolicyConfig, index int) (gatewayConfig, bool) {
+	m := ha.manager
+
 	gwc := gatewayConfig{
 		egressIP4: EgressIPNotFoundIPv4,
 		egressIP6: EgressIPNotFoundIPv6,
@@ -1035,17 +1353,35 @@ func (ha *haManager) gatewayConfigLocked(config *PolicyConfig, index int) (gatew
 
 	// The local node is the active gateway. Matching traffic is dropped by
 	// the datapath for as long as the egress IP is not assigned.
-	if ha.bindings[e.egressIP] == nil {
+	b := ha.bindings[e.egressIP]
+	if b == nil {
 		return gwc, true
 	}
 
-	// There is no egress IP for the other address family: its traffic is
-	// dropped.
-	if config.v4Needed && e.egressIP.Is4() {
-		gwc.egressIP4 = e.egressIP
+	var otherIP4, otherIP6 netip.Addr
+	if b.mode == v2.EgressGatewayHAModeL2 {
+		gwc.ifaceName = b.ifName
+		if b.egressViaDevice {
+			gwc.egressIfindex = uint32(b.ifIndex)
+		}
+		if m.nodeAddrTable != nil {
+			otherIP4, otherIP6 = deviceGetPrimaryAddresses(m, b.ifName)
+		}
 	}
-	if config.v6Needed && e.egressIP.Is6() {
-		gwc.egressIP6 = e.egressIP
+
+	// Only the egress IP is highly available. Traffic of the other address
+	// family leaves with the primary address of the same device, if any.
+	if e.egressIP.Is4() {
+		otherIP4 = e.egressIP
+	} else {
+		otherIP6 = e.egressIP
+	}
+
+	if config.v4Needed && otherIP4.IsValid() {
+		gwc.egressIP4 = otherIP4
+	}
+	if config.v6Needed && otherIP6.IsValid() {
+		gwc.egressIP6 = otherIP6
 	}
 	gwc.localNodeConfiguredAsGateway = true
 

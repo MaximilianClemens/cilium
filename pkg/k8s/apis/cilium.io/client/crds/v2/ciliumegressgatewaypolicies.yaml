@@ -102,6 +102,23 @@ spec:
                       unset, as well as the agents to be running with the
                       --enable-egress-gateway-ha option.
                     properties:
+                      interface:
+                        description: |-
+                          Interface is the network interface the egress IP is assigned to and
+                          announced on in L2 mode. When set, egress traffic leaves the gateway
+                          node through this interface, which requires a route to the
+                          destinations via this interface to exist on all candidate nodes.
+
+                          When unset, the egress IP is assigned to the interface which is
+                          connected to the network of the egress IP: the interface with the
+                          most specific route without a next hop covering the egress IP. A node
+                          without such an interface does not act as gateway. The interface used
+                          by egress traffic is chosen by the routing table of the gateway node,
+                          as it is the case for gateways that are not highly available.
+
+                          Can only be set in L2 mode.
+                        maxLength: 15
+                        type: string
                       mode:
                         description: |-
                           Mode selects how the egress IP is assigned to the active gateway node
@@ -110,12 +127,21 @@ spec:
                           "BGP" assigns the egress IP to a dummy interface managed by Cilium.
                           The egress IP is advertised to BGP peers when the policy is selected
                           by a CiliumBGPAdvertisement of type EgressGateway.
+
+                          "L2" assigns the egress IP to a network interface of the active
+                          gateway and announces it with gratuitous ARP (IPv4) or unsolicited
+                          neighbor advertisements (IPv6).
                         enum:
                         - BGP
+                        - L2
                         type: string
                     required:
                     - mode
                     type: object
+                    x-kubernetes-validations:
+                    - message: interface can only be set when mode is L2
+                      rule: self.mode == 'L2' || !has(self.interface) || self.interface.size()
+                        == 0
                   interface:
                     description: |-
                       Interface is the network interface to which the egress IP address
@@ -199,7 +225,8 @@ spec:
                 - message: highAvailability requires egressIP to be set
                   rule: '!has(self.highAvailability) || (has(self.egressIP) && self.egressIP.size()
                     > 0)'
-                - message: highAvailability can't be combined with interface
+                - message: highAvailability can't be combined with interface, use
+                    highAvailability.interface instead
                   rule: '!has(self.highAvailability) || !has(self.interface) || self.interface.size()
                     == 0'
               egressGateways:
@@ -257,6 +284,23 @@ spec:
                         unset, as well as the agents to be running with the
                         --enable-egress-gateway-ha option.
                       properties:
+                        interface:
+                          description: |-
+                            Interface is the network interface the egress IP is assigned to and
+                            announced on in L2 mode. When set, egress traffic leaves the gateway
+                            node through this interface, which requires a route to the
+                            destinations via this interface to exist on all candidate nodes.
+
+                            When unset, the egress IP is assigned to the interface which is
+                            connected to the network of the egress IP: the interface with the
+                            most specific route without a next hop covering the egress IP. A node
+                            without such an interface does not act as gateway. The interface used
+                            by egress traffic is chosen by the routing table of the gateway node,
+                            as it is the case for gateways that are not highly available.
+
+                            Can only be set in L2 mode.
+                          maxLength: 15
+                          type: string
                         mode:
                           description: |-
                             Mode selects how the egress IP is assigned to the active gateway node
@@ -265,12 +309,21 @@ spec:
                             "BGP" assigns the egress IP to a dummy interface managed by Cilium.
                             The egress IP is advertised to BGP peers when the policy is selected
                             by a CiliumBGPAdvertisement of type EgressGateway.
+
+                            "L2" assigns the egress IP to a network interface of the active
+                            gateway and announces it with gratuitous ARP (IPv4) or unsolicited
+                            neighbor advertisements (IPv6).
                           enum:
                           - BGP
+                          - L2
                           type: string
                       required:
                       - mode
                       type: object
+                      x-kubernetes-validations:
+                      - message: interface can only be set when mode is L2
+                        rule: self.mode == 'L2' || !has(self.interface) || self.interface.size()
+                          == 0
                     interface:
                       description: |-
                         Interface is the network interface to which the egress IP address
@@ -354,7 +407,8 @@ spec:
                   - message: highAvailability requires egressIP to be set
                     rule: '!has(self.highAvailability) || (has(self.egressIP) && self.egressIP.size()
                       > 0)'
-                  - message: highAvailability can't be combined with interface
+                  - message: highAvailability can't be combined with interface, use
+                      highAvailability.interface instead
                     rule: '!has(self.highAvailability) || !has(self.interface) ||
                       self.interface.size() == 0'
                 maxItems: 64

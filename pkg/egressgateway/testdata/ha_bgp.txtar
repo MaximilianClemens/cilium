@@ -24,6 +24,10 @@ egress/ha-addresses addresses.actual
 egress/policy-maps-dump policymap.actual
 * cmp policymap.actual policymap.expected.1
 
+# The egress IP is advertised by the BGP control plane instead of being announced.
+egress/ha-announcements announcements.actual
+empty announcements.actual
+
 # The device dedicated to the egress IPs does not carry traffic: there is no
 # reverse path filter to relax.
 db/empty sysctl

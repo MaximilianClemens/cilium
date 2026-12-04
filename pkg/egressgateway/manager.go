@@ -24,6 +24,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 
 	cmtypes "github.com/cilium/cilium/pkg/clustermesh/types"
+	"github.com/cilium/cilium/pkg/datapath/gneigh"
 	"github.com/cilium/cilium/pkg/datapath/linux/sysctl"
 	"github.com/cilium/cilium/pkg/datapath/tables"
 	"github.com/cilium/cilium/pkg/datapath/tunnel"
@@ -74,8 +75,8 @@ const (
 	eventUpdateNode
 	eventDeleteNode
 	// eventUpdateHA is set when the state of the highly available gateways
-	// changes: a lease got a new holder, or the local node became or stopped
-	// being the active gateway.
+	// changes: a lease got a new holder, the local node became or stopped
+	// being the active gateway, or the devices of the local node changed.
 	eventUpdateHA
 )
 
@@ -197,12 +198,14 @@ type Params struct {
 	DB            *statedb.DB
 	DeviceTable   statedb.Table[*tables.Device]
 	NodeAddrTable statedb.Table[tables.NodeAddress]
+	RouteTable    statedb.Table[*tables.Route]
 	GatewayTable  statedb.RWTable[*egwTables.Gateway]
 
 	HAConfig     HAConfig
 	Clientset    k8sClient.Clientset
 	Leases       resource.Resource[*coordinationv1.Lease]
-	HAAddressOps haAddressOps `optional:"true"`
+	GNeighSender gneigh.Sender `optional:"true"`
+	HAAddressOps haAddressOps  `optional:"true"`
 
 	Lifecycle cell.Lifecycle
 }

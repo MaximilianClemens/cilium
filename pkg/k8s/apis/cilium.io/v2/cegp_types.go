@@ -90,7 +90,7 @@ type CiliumEgressGatewayPolicySpec struct {
 // used to SNAT traffic).
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.highAvailability) || (has(self.egressIP) && self.egressIP.size() > 0)",message="highAvailability requires egressIP to be set"
-// +kubebuilder:validation:XValidation:rule="!has(self.highAvailability) || !has(self.interface) || self.interface.size() == 0",message="highAvailability can't be combined with interface"
+// +kubebuilder:validation:XValidation:rule="!has(self.highAvailability) || !has(self.interface) || self.interface.size() == 0",message="highAvailability can't be combined with interface, use highAvailability.interface instead"
 type EgressGateway struct {
 	// This is a label selector which selects the node that should act as
 	// egress gateway for the given policy.
@@ -163,7 +163,7 @@ type EgressGateway struct {
 // EgressGatewayHAMode defines how the egress IP of a highly available egress
 // gateway is assigned to the active gateway node and announced to the network.
 //
-// +kubebuilder:validation:Enum=BGP
+// +kubebuilder:validation:Enum=BGP;L2
 type EgressGatewayHAMode string
 
 const (
@@ -172,10 +172,18 @@ const (
 	// control plane when it is selected by a CiliumBGPAdvertisement of
 	// type EgressGateway.
 	EgressGatewayHAModeBGP EgressGatewayHAMode = "BGP"
+
+	// EgressGatewayHAModeL2 assigns the egress IP to a network interface
+	// attached to the L2 network the egress IP belongs to, and announces it
+	// with gratuitous ARP (IPv4) or unsolicited neighbor advertisements
+	// (IPv6).
+	EgressGatewayHAModeL2 EgressGatewayHAMode = "L2"
 )
 
 // EgressGatewayHighAvailability is the configuration of a highly available
 // egress gateway.
+//
+// +kubebuilder:validation:XValidation:rule="self.mode == 'L2' || !has(self.interface) || self.interface.size() == 0",message="interface can only be set when mode is L2"
 type EgressGatewayHighAvailability struct {
 	// Mode selects how the egress IP is assigned to the active gateway node
 	// and how it is announced to the network.
@@ -184,8 +192,30 @@ type EgressGatewayHighAvailability struct {
 	// The egress IP is advertised to BGP peers when the policy is selected
 	// by a CiliumBGPAdvertisement of type EgressGateway.
 	//
+	// "L2" assigns the egress IP to a network interface of the active
+	// gateway and announces it with gratuitous ARP (IPv4) or unsolicited
+	// neighbor advertisements (IPv6).
+	//
 	// +kubebuilder:validation:Required
 	Mode EgressGatewayHAMode `json:"mode"`
+
+	// Interface is the network interface the egress IP is assigned to and
+	// announced on in L2 mode. When set, egress traffic leaves the gateway
+	// node through this interface, which requires a route to the
+	// destinations via this interface to exist on all candidate nodes.
+	//
+	// When unset, the egress IP is assigned to the interface which is
+	// connected to the network of the egress IP: the interface with the
+	// most specific route without a next hop covering the egress IP. A node
+	// without such an interface does not act as gateway. The interface used
+	// by egress traffic is chosen by the routing table of the gateway node,
+	// as it is the case for gateways that are not highly available.
+	//
+	// Can only be set in L2 mode.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=15
+	Interface string `json:"interface,omitempty"`
 }
 
 type EgressRule struct {

@@ -15,9 +15,17 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/cilium/cilium/pkg/datapath/linux/safenetlink"
+	v2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
 	"github.com/cilium/cilium/pkg/logging/logfields"
 	"github.com/cilium/cilium/pkg/time"
 )
+
+// haAnnounceRepeatDelays are the delays after which the announcement of a
+// newly assigned egress IP is repeated, in case the first one got lost.
+var haAnnounceRepeatDelays = []time.Duration{
+	1 * time.Second,
+	2 * time.Second,
+}
 
 // haStatusBindDelayed is the status of an egress IP which is not assigned to
 // the active node yet, see bindNotBeforeLocked.
@@ -123,11 +131,16 @@ func (*netlinkAddressOps) DeleteAddress(ifIndex int, addr netip.Addr) error {
 // haBinding is an egress IP assigned to a device of the local node.
 type haBinding struct {
 	addr    netip.Addr
+	mode    v2.EgressGatewayHAMode
 	ifName  string
 	ifIndex int
 
 	// leaseName is the name of the lease the egress IP is assigned under.
 	leaseName string
+
+	// egressViaDevice is true if the egress traffic has to leave through
+	// the device the egress IP is assigned to.
+	egressViaDevice bool
 
 	// validUntil is the point in time at which the kernel removes the egress
 	// IP from the device, unless its lifetime is extended before.
@@ -167,14 +180,15 @@ func (ha *haManager) syncBindingsLocked() bool {
 
 	changed := false
 
-	// Remove the addresses first: the device may have been set up again. An
-	// address which has moved to another group is removed as well, even if
-	// the local node is the active node of both groups: it is not covered by
-	// the lease it has been assigned under anymore.
+	// Remove the addresses first: an address may have to move from one
+	// device to another. An address which has moved to another group is
+	// removed as well, even if the local node is the active node of both
+	// groups: it is not covered by the lease it has been assigned under
+	// anymore.
 	for ip, b := range ha.bindings {
 		d, ok := desired[ip]
 		if ok && d.elector.leaseName == b.leaseName && ha.addressLifetime(d.elector.renewStart) >= time.Second &&
-			d.addr.ifErr == "" && d.addr.ifIndex == b.ifIndex {
+			d.addr.mode == b.mode && d.addr.ifErr == "" && d.addr.ifIndex == b.ifIndex {
 			continue
 		}
 		ha.unbindLocked(b)
@@ -183,10 +197,17 @@ func (ha *haManager) syncBindingsLocked() bool {
 
 	for ip, d := range desired {
 		prev, prevErr := ha.bindings[ip], d.addr.bindErr
+		var prevBinding haBinding
+		if prev != nil {
+			prevBinding = *prev
+		}
 
 		d.addr.bindErr = ha.bindLocked(d.addr, d.elector)
 
-		if ha.bindings[ip] != prev || d.addr.bindErr != prevErr {
+		cur := ha.bindings[ip]
+		if cur != prev || d.addr.bindErr != prevErr {
+			changed = true
+		} else if cur != nil && (cur.ifName != prevBinding.ifName || cur.egressViaDevice != prevBinding.egressViaDevice) {
 			changed = true
 		}
 	}
@@ -258,24 +279,45 @@ func (ha *haManager) bindLocked(addr *haAddress, e *haElector) string {
 	}
 	delete(ha.bindErrs, ip)
 
+	// The egress traffic has to leave through the device the egress IP is
+	// assigned to if the policy asks for that device.
+	egressViaDevice := addr.mode == v2.EgressGatewayHAModeL2 && addr.iface != ""
+
 	if b != nil {
+		// The address has been removed by the kernel if its lifetime could
+		// not be extended in time. The neighbors may have forgotten about
+		// it in the meantime.
+		expired := now.After(b.validUntil)
 		b.validUntil = now.Add(lifetime)
+		b.ifName = ifName
+		b.egressViaDevice = egressViaDevice
+		if expired && b.mode == v2.EgressGatewayHAModeL2 {
+			ha.announce(b)
+		}
 		return ""
 	}
 
-	ha.bindings[ip] = &haBinding{
-		addr:       ip,
-		ifName:     ifName,
-		ifIndex:    ifIndex,
-		leaseName:  e.leaseName,
-		validUntil: now.Add(lifetime),
+	b = &haBinding{
+		addr:            ip,
+		mode:            addr.mode,
+		ifName:          ifName,
+		ifIndex:         ifIndex,
+		leaseName:       e.leaseName,
+		egressViaDevice: egressViaDevice,
+		validUntil:      now.Add(lifetime),
 	}
+	ha.bindings[ip] = b
 
 	ha.logger.Info("Assigned egress IP",
 		logfields.EgressIP, ip,
 		logfields.Device, ifName,
 		logfields.Mode, addr.mode,
 	)
+
+	if b.mode == v2.EgressGatewayHAModeL2 {
+		ha.announce(b)
+		ha.repeatAnnouncement(b)
+	}
 
 	return ""
 }
@@ -304,4 +346,57 @@ func (ha *haManager) unbindLocked(b *haBinding) {
 		logfields.EgressIP, b.addr,
 		logfields.Device, b.ifName,
 	)
+}
+
+// announce tells the neighbors on the network of the device that the egress
+// IP is now reachable through the local node, using a gratuitous ARP for
+// IPv4 and an unsolicited neighbor advertisement for IPv6.
+func (ha *haManager) announce(b *haBinding) {
+	if ha.announcer == nil {
+		return
+	}
+
+	iface, err := ha.announcer.InterfaceByIndex(b.ifIndex)
+	if err == nil {
+		if b.addr.Is4() {
+			err = ha.announcer.SendArp(iface, b.addr, iface.HardwareAddr())
+		} else {
+			err = ha.announcer.SendNd(iface, b.addr, iface.HardwareAddr())
+		}
+	}
+	if err != nil {
+		ha.logger.Warn("Failed to announce egress IP",
+			logfields.Error, err,
+			logfields.EgressIP, b.addr,
+			logfields.Device, b.ifName,
+		)
+	}
+}
+
+// repeatAnnouncement announces the egress IP a few more times, for as long as
+// it stays assigned.
+func (ha *haManager) repeatAnnouncement(b *haBinding) {
+	if ha.announcer == nil {
+		return
+	}
+
+	m := ha.manager
+	ha.wg.Go(func() {
+		for _, delay := range haAnnounceRepeatDelays {
+			select {
+			case <-ha.ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+
+			m.Lock()
+			assigned := ha.bindings[b.addr] == b
+			m.Unlock()
+			if !assigned {
+				return
+			}
+
+			ha.announce(b)
+		}
+	})
 }

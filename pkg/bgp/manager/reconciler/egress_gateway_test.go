@@ -413,6 +413,7 @@ func Test_EgressGatewayAdvertisements(t *testing.T) {
 			gateways: []*egwTables.Gateway{
 				egressGatewayRow(redEgressPolicyName, 0, redEgressPolicyLabels, redEgressIPv4, egwTables.GatewayRoleActive),
 				haEgressGatewayRow(redEgressPolicyName, 1, redEgressPolicyLabels, redEgressIP2v4, v2.EgressGatewayHAModeBGP, egwTables.GatewayRoleActive),
+				haEgressGatewayRow(redEgressPolicyName, 2, redEgressPolicyLabels, redEgressIPv6, v2.EgressGatewayHAModeL2, egwTables.GatewayRoleActive),
 			},
 			expectedPolicyAFPaths: map[resource.Key]map[types.Family]map[string]struct{}{
 				redEgressPolicyKey: {
@@ -420,10 +421,14 @@ func Test_EgressGatewayAdvertisements(t *testing.T) {
 						prefix(redEgressIPv4):  struct{}{},
 						prefix(redEgressIP2v4): struct{}{},
 					},
+					ipv6Unicast: {
+						prefix(redEgressIPv6): struct{}{},
+					},
 				},
 			},
 			expectedRPs: []*bgpTables.DesiredRoutePolicy{
 				egressGatewayRoutePolicy(redPeer65001, redEgressPolicyName, "65000:400", redEgressIPv4, redEgressIP2v4),
+				egressGatewayRoutePolicy(redPeer65001, redEgressPolicyName, "65000:400", redEgressIPv6),
 			},
 		},
 		{

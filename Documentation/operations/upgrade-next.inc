@@ -150,8 +150,8 @@ The following options have been introduced in this version of Cilium:
   ``egressGateway.ha.enabled``) enables highly available egress gateways. The
   gateway nodes of a ``CiliumEgressGatewayPolicy`` with the new
   ``highAvailability`` field elect an active node, which assigns the egress IP
-  and announces it with BGP. The timing of the election can be changed with
-  ``--egress-gateway-ha-lease-duration``,
+  and announces it on the local network or with BGP. The timing of the election
+  can be changed with ``--egress-gateway-ha-lease-duration``,
   ``--egress-gateway-ha-renew-deadline`` and ``--egress-gateway-ha-retry-period``
   (Helm values ``egressGateway.ha.leaseDuration``,
   ``egressGateway.ha.leaseRenewDeadline`` and
