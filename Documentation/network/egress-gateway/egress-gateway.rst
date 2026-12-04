@@ -492,8 +492,9 @@ the egress IP is announced:
       mode: L2
 
 The ``egressIP`` field is required and the ``interface`` field of the gateway
-cannot be used. Do not assign the egress IP to the nodes yourself: Cilium adds
-it to the active node and removes it again.
+cannot be used. The egress IP must be a unicast address that is neither a
+loopback nor a link-local address. Do not assign the egress IP to the nodes
+yourself: Cilium adds it to the active node and removes it again.
 
 The field is also available for the entries of the ``egressGateways`` list.
 
@@ -529,9 +530,8 @@ hop for the network of the egress IP.
       interface: eth1
 
 Cilium must be running on the interface, see the ``--devices`` agent option. A
-node on which the interface is missing or down does not take part in the
-election. When the active node loses the interface, it gives up the egress IP
-and another node takes over.
+node on which the interface is missing or down cannot assign the egress IP,
+see :ref:`egress-gateway-ha-failover`.
 
 BGP mode
 ~~~~~~~~
@@ -554,31 +554,55 @@ See :ref:`bgp-adverts-egress-gateway` for the configuration.
 
 This mode requires a kernel with support for dummy interfaces
 (``CONFIG_DUMMY``). A node on which Cilium is not able to create the interface
-does not take part in the election.
+cannot assign the egress IP, see :ref:`egress-gateway-ha-failover`.
+
+.. _egress-gateway-ha-failover:
 
 Failover
 --------
 
 The gateways with the same ``nodeSelector`` share a lease. They are active on
-the same node and fail over together. An egress IP can only be used by gateways
-with the same ``nodeSelector``. Cilium does not serve other gateways that use
-the same egress IP.
+the same node and fail over together.
 
-The active node gives up the egress IP in these cases:
+A node does not take part in the election in these cases:
+
+* The interface of one of the egress IPs is down, or Cilium is not able to
+  create the ``cilium_egw_ha`` interface.
+* The node has no interface for any of the egress IPs.
+
+The active node gives up the egress IPs in these cases:
 
 * When the agent stops, or the node does not match the ``nodeSelector``
-  anymore, the agent removes the egress IP and releases the lease. Another
+  anymore, the agent removes the egress IPs and releases the lease. Another
   node takes over within a few seconds. This also happens when the agent
   restarts, for example during an upgrade of Cilium.
+* When the node is not able to assign one of the egress IPs anymore, for
+  example because an interface went down or lost its route to the network of
+  the egress IP, the agent does the same.
 * When the node fails or loses the connection to the Kubernetes API server,
   another node takes over once the lease has expired. With the default
   settings this takes between 13 and 24 seconds.
 
 An agent that stops has to release its lease before its pod is killed. If the
-termination grace period of the agent pods is too short for that, see the
-``terminationGracePeriodSeconds`` Helm value, the node is handled like a failed
-node: another node takes over once the lease has expired, unless the agent is
-running again by then.
+termination grace period of the agent pods is too short for that, the node is
+handled like a failed node: another node takes over once the lease has expired,
+unless the agent is running again by then. The default of the
+``terminationGracePeriodSeconds`` Helm value, one second, can be too short.
+
+A node that has no interface for some of the egress IPs still takes part in
+the election. This can be the case on all the nodes, for example when an egress
+IP does not belong to any of their networks, and it must not take down the
+other gateways with the same ``nodeSelector``. Such a node leaves the gateways
+to the nodes that can assign all the egress IPs: it only takes a lease three
+retry periods after the lease has been released, and five retry periods after
+it has expired. It then serves the egress IPs that it is able to assign. The
+traffic of the other gateways is dropped.
+
+Gateways with different ``nodeSelector`` fields are elected independently, even
+if the selectors match the same nodes. If the egress IPs of your gateways
+belong to different networks, consider one selector per network, for example
+with an additional node label. A node that loses one of the networks then only
+gives up the gateways of that network.
 
 The egress IP is assigned with a limited lifetime, which the agent extends each
 time it renews the lease. If the agent is not able to renew the lease, the
@@ -601,7 +625,9 @@ nodes.
 
 The timing of the election can be changed with the following options. The lease
 duration must be a whole number of seconds, and at least the sum of the renew
-deadline, the retry period and two seconds.
+deadline, the retry period and three seconds. The renew deadline must be
+greater than 1.2 times the retry period. The retry period must be at least 100
+milliseconds.
 
 ====================================== ======================================= =======
 Agent option                           Helm value                              Default
@@ -611,11 +637,43 @@ Agent option                           Helm value                              D
 ``--egress-gateway-ha-retry-period``   ``egressGateway.ha.leaseRetryPeriod``   2s
 ====================================== ======================================= =======
 
+Changes to policies and leases
+------------------------------
+
+An egress IP can only be used by gateways with the same ``nodeSelector``. If
+policies use the same egress IP with different selectors, Cilium serves the
+gateways that have the selector of the oldest of these policies, and reports
+the other ones in the ``Status`` column of the ``egress-gateways`` table.
+
+A lease only keeps the nodes of one ``nodeSelector`` from using an egress IP at
+the same time. The following changes move an egress IP to another lease. The
+new active node waits for one lease duration before it assigns the egress IP,
+as the previous active node may not have noticed the change yet. The traffic
+that matches the policy is dropped in the meantime.
+
+* The ``nodeSelector`` of a gateway is changed. To move a gateway to other
+  nodes without this interruption, change the labels of the nodes instead.
+* An egress IP is removed from a gateway and added to a gateway with another
+  ``nodeSelector`` within one lease duration.
+
+The same applies to a lease that is deleted while a node holds it. Do not
+delete the leases of active gateways.
+
 Limitations
 -----------
 
 * One node is active for all the gateways with the same ``nodeSelector``. The
   traffic is not balanced between the gateway nodes.
+* All the nodes that match a ``nodeSelector`` should be able to assign all the
+  egress IPs of the gateways that use it. An active node that cannot assign
+  one of the egress IPs does not hand over to a node that becomes able to
+  assign all of them later, for example because it joined the cluster after
+  the election. The ``Status`` column of the ``egress-gateways`` table shows
+  such egress IPs. Restart the agent pod of the active node to hand over.
+* When the active node gives up the gateways because it cannot assign one of
+  the egress IPs anymore, and no other node is able to assign all of them, the
+  gateways with the same ``nodeSelector`` are interrupted for about three retry
+  periods.
 * The egress IP covers one address family. In ``L2`` mode, traffic of the other
   address family leaves with the primary address of the same interface on the
   active node. In ``BGP`` mode it is dropped. To get a highly available egress

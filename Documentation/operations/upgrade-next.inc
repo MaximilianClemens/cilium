@@ -89,11 +89,15 @@ Informational Notes
   instead of its name right away, rather than up to 15 seconds later.
 * Deprecated IP addresses, which have a preferred lifetime of zero, are no
   longer selected as the primary or NodePort address of a network device if
-  the device has another address of the same family.
+  the device has another address of the same family that is not deprecated.
+  The Kubernetes node IP is still selected.
 * The ``ValidatingAdmissionPolicy`` and ``ValidatingAdmissionPolicyBinding``
   that restrict the names of the leases the Cilium agent can modify have been
   renamed from ``cilium-l2announce-lease-name`` to ``cilium-agent-lease-name``.
-  They now also cover the leases of highly available egress gateways.
+  They now also cover the leases of highly available egress gateways. Helm
+  removes the old resources. If you apply the manifests with a tool that does
+  not remove resources, delete the old policy and its binding: they reject the
+  leases of highly available egress gateways.
 
 Changes to Features
 ~~~~~~~~~~~~~~~~~~~

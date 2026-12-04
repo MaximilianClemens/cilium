@@ -1150,6 +1150,9 @@ All the nodes that can act as gateway need a BGP peering that selects the
 advertisement. A node withdraws the egress IP as soon as it is not the gateway
 of the policy anymore.
 
+If two or more advertisements match the same policy, the union of their
+communities and the largest of their local preferences are used.
+
 .. _bgp-override:
 
 BGP Configuration Override
