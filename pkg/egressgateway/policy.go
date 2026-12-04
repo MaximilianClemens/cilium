@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package egressgateway
 
 import (
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"net/netip"
 	"slices"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/cilium/cilium/pkg/datapath/linux/route"
 	"github.com/cilium/cilium/pkg/datapath/linux/safenetlink"
 	"github.com/cilium/cilium/pkg/datapath/tables"
+	egwTables "github.com/cilium/cilium/pkg/egressgateway/tables"
 	k8sConst "github.com/cilium/cilium/pkg/k8s/apis/cilium.io"
 	v2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
 	slim_metav1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/apis/meta/v1"
@@ -24,6 +28,7 @@ import (
 	"github.com/cilium/cilium/pkg/policy"
 	"github.com/cilium/cilium/pkg/policy/api"
 	policyTypes "github.com/cilium/cilium/pkg/policy/types"
+	"github.com/cilium/cilium/pkg/time"
 )
 
 // policyGatewayConfig is the internal representation of an egress gateway,
@@ -32,6 +37,27 @@ type policyGatewayConfig struct {
 	nodeSelector *policyTypes.LabelSelector
 	iface        string
 	egressIP     netip.Addr
+
+	// ha is the high availability configuration of the gateway. It is nil
+	// if the gateway is not highly available.
+	ha *haGatewayConfig
+}
+
+// gatewayState is the state of a gateway of a policy that is exposed through
+// the egress gateways table.
+type gatewayState struct {
+	// activeNode is the name of the node acting as gateway
+	activeNode string
+	// gatewayIP is the IP of the node acting as gateway
+	gatewayIP netip.Addr
+	// role is the role of the local node
+	role egwTables.GatewayRole
+	// iface is the interface of the local node holding the egress IP
+	iface string
+	// lease is the name of the lease used to elect the active node
+	lease string
+	// status describes why the gateway is not operational
+	status string
 }
 
 // gatewayConfig is the gateway configuration derived at runtime from a policy.
@@ -72,6 +98,16 @@ type PolicyConfig struct {
 	matchedEndpoints  map[endpointID]*endpointMetadata
 	v4Needed          bool
 	v6Needed          bool
+
+	// labels are the labels of the policy
+	labels map[string]string
+
+	// creationTimestamp is the time at which the policy has been created
+	creationTimestamp time.Time
+
+	// gatewayStates holds the state of each of the gateways in
+	// policyGwConfigs, in the same order.
+	gatewayStates []gatewayState
 }
 
 // PolicyID includes policy name and namespace
@@ -119,10 +155,37 @@ func (config *policyGatewayConfig) selectsNodeAsGateway(node nodeTypes.Node) boo
 	return policyTypes.Matches(config.nodeSelector, labels.K8sSet(node.Labels))
 }
 
+// isHighlyAvailable returns true if at least one of the gateways of the
+// policy is highly available.
+func (config *PolicyConfig) isHighlyAvailable() bool {
+	return slices.ContainsFunc(config.policyGwConfigs, func(gc policyGatewayConfig) bool {
+		return gc.ha != nil
+	})
+}
+
 func (config *PolicyConfig) regenerateGatewayConfig(manager *Manager) {
 	config.gatewayConfigs = make([]gatewayConfig, 0, len(config.policyGwConfigs))
+	config.gatewayStates = make([]gatewayState, len(config.policyGwConfigs))
 
-	for _, policyGwc := range config.policyGwConfigs {
+	for i, policyGwc := range config.policyGwConfigs {
+		state := &config.gatewayStates[i]
+		state.role = egwTables.GatewayRoleNone
+
+		if policyGwc.ha != nil {
+			// The gateway node is not the first matching one, but the one
+			// elected by the matching nodes.
+			if manager.ha == nil {
+				state.status = "highly available egress gateways are not enabled"
+				continue
+			}
+
+			*state = manager.ha.gatewayStateLocked(haEntryKey{policy: config.id, index: i})
+			if gwc, found := manager.ha.gatewayConfigLocked(config, i); found {
+				config.gatewayConfigs = append(config.gatewayConfigs, gwc)
+			}
+			continue
+		}
+
 		gwc := gatewayConfig{
 			egressIP4: netip.IPv4Unspecified(),
 			egressIP6: netip.IPv6Unspecified(),
@@ -139,8 +202,14 @@ func (config *PolicyConfig) regenerateGatewayConfig(manager *Manager) {
 				continue
 			}
 			gwc.gatewayIP = addr
+			state.activeNode = node.Name
+			state.gatewayIP = addr
 
 			if node.IsLocal() {
+				// The local node is the gateway, whether it is able to
+				// select the egress IP or not.
+				state.role = egwTables.GatewayRoleActive
+
 				err := gwc.deriveFromPolicyGatewayConfig(manager, &policyGwc, config.v4Needed, config.v6Needed)
 				if err != nil {
 					manager.logger.Error(
@@ -150,6 +219,9 @@ func (config *PolicyConfig) regenerateGatewayConfig(manager *Manager) {
 						logfields.Interface, policyGwc.iface,
 						logfields.EgressIP, policyGwc.egressIP,
 					)
+					state.status = err.Error()
+				} else {
+					state.iface = gwc.ifaceName
 				}
 			}
 
@@ -157,6 +229,7 @@ func (config *PolicyConfig) regenerateGatewayConfig(manager *Manager) {
 		}
 
 		if gwc.gatewayIP == GatewayNotFoundIPv4 {
+			state.status = "no gateway node found"
 			continue
 		}
 
@@ -164,12 +237,44 @@ func (config *PolicyConfig) regenerateGatewayConfig(manager *Manager) {
 	}
 
 	if len(config.gatewayConfigs) == 0 {
-		config.gatewayConfigs = append(config.gatewayConfigs, gatewayConfig{
-			egressIP4: netip.IPv4Unspecified(),
-			egressIP6: netip.IPv6Unspecified(),
-			gatewayIP: GatewayNotFoundIPv4,
-		})
+		config.gatewayConfigs = append(config.gatewayConfigs, config.noGatewayConfig(manager))
 	}
+}
+
+// noGatewayConfig returns the gateway configuration of a policy which does
+// not have any usable gateway.
+func (config *PolicyConfig) noGatewayConfig(manager *Manager) gatewayConfig {
+	gwc := gatewayConfig{
+		egressIP4: netip.IPv4Unspecified(),
+		egressIP6: netip.IPv6Unspecified(),
+		gatewayIP: GatewayNotFoundIPv4,
+	}
+
+	if !config.isHighlyAvailable() {
+		return gwc
+	}
+
+	// Without a gateway, the datapath drops the matching traffic of the local
+	// endpoints, but forwards the one received from other nodes with its
+	// source address left as it is. The other nodes may still consider the
+	// local node to be the active node of a highly available gateway: they
+	// may not have noticed yet that it gave up, or it may be named by a lease
+	// it did not get to release. The traffic they send has to be dropped
+	// instead of leaving the cluster with the address of the endpoint.
+	//
+	// This is what the datapath does on a gateway node without an egress IP,
+	// for the traffic of the local endpoints as well.
+	localNode := manager.localNodeLocked()
+	if localNode == nil {
+		return gwc
+	}
+	if addr := localNode.GetNodeIP(false); addr.IsValid() {
+		gwc.gatewayIP = addr
+		gwc.egressIP4 = EgressIPNotFoundIPv4
+		gwc.egressIP6 = EgressIPNotFoundIPv6
+	}
+
+	return gwc
 }
 
 func deviceGetPrimaryAddresses(manager *Manager, iface string) (netip.Addr, netip.Addr) {
@@ -423,6 +528,11 @@ func parseEgressGateway(egressGateway *v2.EgressGateway) (*policyGatewayConfig, 
 		return nil, fmt.Errorf("egressGateway can't be empty")
 	}
 
+	ha, err := parseHAGatewayConfig(egressGateway)
+	if err != nil {
+		return nil, err
+	}
+
 	if egressGateway.Interface != "" && egressGateway.EgressIP != "" {
 		return nil, fmt.Errorf("gateway configuration can't specify both an interface and an egress IP")
 	}
@@ -430,6 +540,7 @@ func parseEgressGateway(egressGateway *v2.EgressGateway) (*policyGatewayConfig, 
 	policyGwc := &policyGatewayConfig{
 		nodeSelector: policyTypes.NewLabelSelector(api.NewESFromK8sLabelSelector(labels.LabelSourceK8sKeyPrefix, egressGateway.NodeSelector)),
 		iface:        egressGateway.Interface,
+		ha:           ha,
 	}
 
 	// EgressIP is not a required field, validate and parse it only if non-empty
@@ -439,7 +550,15 @@ func parseEgressGateway(egressGateway *v2.EgressGateway) (*policyGatewayConfig, 
 			return nil, fmt.Errorf("failed to parse egress IP %s: %w", egressGateway.EgressIP, err)
 		}
 
-		policyGwc.egressIP = addr
+		// An IPv4-mapped IPv6 address is the IPv4 address it maps.
+		policyGwc.egressIP = addr.Unmap()
+	}
+
+	// The egress IP of a highly available gateway is assigned to a device
+	// and announced to the network.
+	if ha != nil && !policyGwc.egressIP.IsGlobalUnicast() {
+		return nil, fmt.Errorf("egress IP %s of a highly available gateway must be a unicast address "+
+			"which is neither a loopback nor a link-local address", policyGwc.egressIP)
 	}
 
 	return policyGwc, nil
@@ -552,6 +671,8 @@ func ParseCEGP(cegp *v2.CiliumEgressGatewayPolicy) (*PolicyConfig, error) {
 		policyGwConfigs:   policyGwConfigs,
 		v4Needed:          v4Needed,
 		v6Needed:          v6Needed,
+		labels:            maps.Clone(cegp.Labels),
+		creationTimestamp: cegp.CreationTimestamp.Time,
 		id: types.NamespacedName{
 			Name: name,
 		},

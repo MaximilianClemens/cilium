@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package tables
 
 import (
@@ -328,6 +330,175 @@ var nodeAddressTests = []struct {
 			netip.MustParseAddr("2600:beef::2"),
 		},
 	},
+
+	{
+		// A deprecated address is not picked as long as there is a preferred
+		// one, even if it is a public address and the preferred one is not.
+		name: "prefer non-deprecated private over deprecated public",
+		addrs: []DeviceAddress{
+			{
+				Addr:       netip.MustParseAddr("1.1.1.1"), // public, but deprecated
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:  netip.MustParseAddr("10.0.0.1"), // private, preferred
+				Scope: RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:       netip.MustParseAddr("2600:beef::1"), // public, but deprecated
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:  netip.MustParseAddr("2001:db8::1"), // private, preferred
+				Scope: RT_SCOPE_UNIVERSE,
+			},
+		},
+		wantAddrs: []netip.Addr{
+			ciliumHostIP,
+			ciliumHostIPLinkScoped,
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("2600:beef::1"),
+			netip.MustParseAddr("2001:db8::1"),
+		},
+		wantPrimary: []netip.Addr{
+			ciliumHostIP,
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("2001:db8::1"),
+		},
+		wantNodePort: []netip.Addr{
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("2001:db8::1"),
+		},
+	},
+
+	{
+		// A deprecated address is not picked as long as there is a preferred
+		// one, even if it is a private address and the preferred one is not.
+		name: "prefer non-deprecated public over deprecated private",
+		addrs: []DeviceAddress{
+			{
+				Addr:       netip.MustParseAddr("10.0.0.1"), // private, but deprecated
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:  netip.MustParseAddr("1.1.1.1"), // public, preferred
+				Scope: RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:       netip.MustParseAddr("2001:db8::1"), // private, but deprecated
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:  netip.MustParseAddr("2600:beef::1"), // public, preferred
+				Scope: RT_SCOPE_UNIVERSE,
+			},
+		},
+		wantAddrs: []netip.Addr{
+			ciliumHostIP,
+			ciliumHostIPLinkScoped,
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("2001:db8::1"),
+			netip.MustParseAddr("2600:beef::1"),
+		},
+		wantPrimary: []netip.Addr{
+			ciliumHostIP,
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("2600:beef::1"),
+		},
+		wantNodePort: []netip.Addr{
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("2600:beef::1"),
+		},
+	},
+
+	{
+		// Deprecated addresses are picked if there is no preferred address of
+		// the same family. A link-local IPv6 address does not count as one.
+		name: "deprecated only",
+		addrs: []DeviceAddress{
+			{
+				Addr:       netip.MustParseAddr("10.0.0.1"),
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:       netip.MustParseAddr("1.1.1.1"),
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:       netip.MustParseAddr("2600:beef::1"),
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:  netip.MustParseAddr("fe80::1"),
+				Scope: RT_SCOPE_LINK,
+			},
+		},
+		wantAddrs: []netip.Addr{
+			ciliumHostIP,
+			ciliumHostIPLinkScoped,
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("2600:beef::1"),
+			netip.MustParseAddr("fe80::1"),
+		},
+		wantPrimary: []netip.Addr{
+			ciliumHostIP,
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("2600:beef::1"),
+		},
+		wantNodePort: []netip.Addr{
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("2600:beef::1"),
+		},
+	},
+
+	{
+		// The address families are independent of each other: a preferred
+		// address of one family does not keep the deprecated addresses of
+		// the other one from being picked.
+		name: "deprecated ipv4 with preferred ipv6",
+		addrs: []DeviceAddress{
+			{
+				Addr:       netip.MustParseAddr("10.0.0.1"),
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:       netip.MustParseAddr("2001:db8::1"),
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:  netip.MustParseAddr("2001:db8::2"),
+				Scope: RT_SCOPE_UNIVERSE,
+			},
+		},
+		wantAddrs: []netip.Addr{
+			ciliumHostIP,
+			ciliumHostIPLinkScoped,
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("2001:db8::1"),
+			netip.MustParseAddr("2001:db8::2"),
+		},
+		wantPrimary: []netip.Addr{
+			ciliumHostIP,
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("2001:db8::2"),
+		},
+		wantNodePort: []netip.Addr{
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("2001:db8::2"),
+		},
+	},
 }
 
 func TestNodeAddress(t *testing.T) {
@@ -460,6 +631,92 @@ func TestNodeAddressHostDevice(t *testing.T) {
 
 		assert.Equal(t, addrs[1].Addr.String(), ciliumHostIP.String())
 		assert.True(t, addrs[1].Primary)
+	}
+}
+
+// TestNodeAddressEgressGatewayHADevice checks that the addresses of the device
+// holding the egress IPs of highly available egress gateways are node
+// addresses, but that they are never picked as primary, NodePort or fallback
+// addresses, as they move between the nodes.
+func TestNodeAddressEgressGatewayHADevice(t *testing.T) {
+	t.Parallel()
+
+	for _, cidrs := range []string{"", "192.0.2.0/24,2001:db8::/64"} {
+		t.Run("nodeport-addresses="+cidrs, func(t *testing.T) {
+			db, devices, nodeAddrs, _ := fixture(t, defaults.AddressScopeMax, func(h *hive.Hive) {
+				h.Viper().Set("nodeport-addresses", cidrs)
+			})
+
+			txn := db.WriteTxn(devices)
+			_, watch := nodeAddrs.AllWatch(txn)
+
+			// The device is not selected, but used nevertheless as all the
+			// devices of its type.
+			devices.Insert(txn, &Device{
+				Index: 1,
+				Name:  defaults.EgressGatewayHADevice,
+				Type:  "dummy",
+				Flags: net.FlagUp,
+				Addrs: []DeviceAddress{
+					{Addr: netip.MustParseAddr("192.0.2.100"), Scope: RT_SCOPE_UNIVERSE, Deprecated: true},
+					{Addr: netip.MustParseAddr("1.1.1.1"), Scope: RT_SCOPE_UNIVERSE, Deprecated: true},
+					{Addr: netip.MustParseAddr("2001:db8::100"), Scope: RT_SCOPE_UNIVERSE, Deprecated: true},
+				},
+				Selected: false,
+			})
+
+			txn.Commit()
+			<-watch // wait for propagation
+
+			addrs := statedb.Collect(nodeAddrs.All(db.ReadTxn()))
+
+			if assert.Len(t, addrs, 3) {
+				for _, addr := range addrs {
+					assert.Equal(t, defaults.EgressGatewayHADevice, addr.DeviceName, "unexpected device of %s", addr.Addr)
+					assert.False(t, addr.Primary, "%s is a primary address", addr.Addr)
+					assert.False(t, addr.NodePort, "%s is a NodePort address", addr.Addr)
+				}
+			}
+
+			// The addresses of other devices are not affected.
+			txn = db.WriteTxn(devices)
+			_, watch = nodeAddrs.AllWatch(txn)
+
+			devices.Insert(txn, &Device{
+				Index: 2,
+				Name:  "test",
+				Flags: net.FlagUp,
+				Addrs: []DeviceAddress{
+					{Addr: netip.MustParseAddr("192.0.2.1"), Scope: RT_SCOPE_UNIVERSE},
+					{Addr: netip.MustParseAddr("2001:db8::1"), Scope: RT_SCOPE_UNIVERSE},
+				},
+				Selected: true,
+			})
+
+			txn.Commit()
+			<-watch // wait for propagation
+
+			got := []string{}
+			for addr := range nodeAddrs.All(db.ReadTxn()) {
+				s := addr.Addr.String() + "@" + addr.DeviceName
+				if addr.Primary {
+					s += " primary"
+				}
+				if addr.NodePort {
+					s += " nodeport"
+				}
+				got = append(got, s)
+			}
+			assert.ElementsMatch(t, []string{
+				"192.0.2.100@" + defaults.EgressGatewayHADevice,
+				"1.1.1.1@" + defaults.EgressGatewayHADevice,
+				"2001:db8::100@" + defaults.EgressGatewayHADevice,
+				"192.0.2.1@test primary nodeport",
+				"2001:db8::1@test primary nodeport",
+				"192.0.2.1@* primary",
+				"2001:db8::1@* primary",
+			}, got)
+		})
 	}
 }
 
@@ -1050,6 +1307,24 @@ func TestPreferredIPv6Address(t *testing.T) {
 				{Addr: netip.MustParseAddr("2600:1900:4001:2a1:0:2::")},
 			},
 			want: netip.MustParseAddr("2600:1900:4001:2a1:0:2::"),
+		},
+		{
+			name: "deprecated_global_first",
+			addrs: []DeviceAddress{
+				{Addr: netip.MustParseAddr("2001:db8::2"), Deprecated: true},
+				{Addr: netip.MustParseAddr("fe80::1")},
+				{Addr: netip.MustParseAddr("2001:db8::1")},
+			},
+			want: netip.MustParseAddr("2001:db8::1"),
+		},
+		{
+			name: "deprecated_global_only",
+			addrs: []DeviceAddress{
+				{Addr: netip.MustParseAddr("fe80::1")},
+				{Addr: netip.MustParseAddr("2001:db8::2"), Deprecated: true},
+				{Addr: netip.MustParseAddr("2001:db8::3"), Deprecated: true},
+			},
+			want: netip.MustParseAddr("2001:db8::2"),
 		},
 	}
 

@@ -1,3 +1,4 @@
+{{- /* This file was not reviewed by a human before submission. */ -}}
 {{/* validate deprecated options are not being used */}}
 
 {{/* Options moved in v1.21 */}}
@@ -146,6 +147,11 @@
   {{- if or (eq (toString .Values.kubeProxyReplacement) "disabled") (and (not (hasKey .Values "kubeProxyReplacement")) (not (semverCompare ">=1.14" (default "1.14" .Values.upgradeCompatibility)))) }}
     {{ fail "Ingress/Gateway API controller and EnvoyConfig require .Values.kubeProxyReplacement to be explicitly set to 'false' or 'true'" }}
   {{- end }}
+{{- end }}
+
+{{/* validate egress gateway */}}
+{{- if and .Values.egressGateway.ha.enabled (not .Values.egressGateway.enabled) }}
+  {{ fail "Highly available egress gateways (.Values.egressGateway.ha.enabled=true) require .Values.egressGateway.enabled=true" }}
 {{- end }}
 
 {{/* validate Cilium operator */}}

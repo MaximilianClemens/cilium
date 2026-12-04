@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package tables
 
 import (
@@ -309,8 +311,10 @@ func (n *nodeAddressController) reconcile(health cell.Health) *statedb.WatchSet 
 			addrsFound.Insert(addr.Addr)
 		}
 
-		// Update fallback address candidates. lxc and cilium_host devices are ignored.
-		if !strings.HasPrefix(dev.Name, "lxc") && dev.Name != defaults.HostDevice {
+		// Update fallback address candidates. lxc and cilium_host devices are ignored,
+		// as well as the device holding the egress IPs of highly available egress
+		// gateways, which move between the nodes.
+		if !strings.HasPrefix(dev.Name, "lxc") && dev.Name != defaults.HostDevice && dev.Name != defaults.EgressGatewayHADevice {
 			n.fallbackAddresses.update(dev)
 		}
 	}
@@ -486,24 +490,53 @@ func (n *nodeAddressController) getAddressesFromDevice(dev *Device, k8sIPv4, k8s
 	ipv4PublicIndex, ipv4PrivateIndex := -1, -1
 	ipv6PublicIndex, ipv6PrivateIndex := -1, -1
 
-	// Do a first pass to pick the addresses.
-	for _, addr := range SortedAddresses(dev.Addrs) {
+	skipAddress := func(addr DeviceAddress) bool {
 		// We keep the scope-based address filtering as was introduced
 		// in 080857bdedca67d58ec39f8f96c5f38b22f6dc0b.
 		skip := addr.Scope > RouteScope(n.AddressScopeMax) || addr.Addr.IsLoopback()
 
 		// Always include LINK scope'd addresses for cilium_host device, regardless
 		// of what the maximum scope is.
-		skip = skip && !(dev.Name == defaults.HostDevice && addr.Scope == RT_SCOPE_LINK)
+		return skip && !(dev.Name == defaults.HostDevice && addr.Scope == RT_SCOPE_LINK)
+	}
 
-		if skip {
+	sortedAddrs := SortedAddresses(dev.Addrs)
+
+	// Deprecated addresses are about to go away, or are not meant to be used by
+	// the node itself, as it is the case for the egress IPs of highly available
+	// egress gateways. They are only picked as NodePort or primary address if the
+	// device has no preferred address of the same family.
+	hasPreferredIPv4, hasPreferredIPv6 := false, false
+	for _, addr := range sortedAddrs {
+		if addr.Deprecated || skipAddress(addr) {
+			continue
+		}
+		if addr.Addr.Is4() {
+			hasPreferredIPv4 = true
+		} else if !addr.Addr.IsLinkLocalUnicast() {
+			hasPreferredIPv6 = true
+		}
+	}
+
+	// The egress IPs of highly available egress gateways in BGP mode are assigned
+	// to a dedicated device and move between the nodes. They are node addresses,
+	// but never NodePort or primary ones.
+	selectable := dev.Name != defaults.EgressGatewayHADevice
+
+	// Do a first pass to pick the addresses.
+	for _, addr := range sortedAddrs {
+		if skipAddress(addr) {
 			continue
 		}
 
 		// index to which this address is appended.
 		index := len(addrs)
 		isPublic := ip.IsPublicAddr(addr.Addr.AsSlice())
-		if addr.Addr.Is4() {
+		eligible := selectable
+		if addr.Deprecated && ((addr.Addr.Is4() && hasPreferredIPv4) || (addr.Addr.Is6() && hasPreferredIPv6)) {
+			eligible = false
+		}
+		if addr.Addr.Is4() && selectable {
 			if addr.Addr.Unmap() == k8sIPv4.Unmap() {
 				// Address matches the K8s Node IP. Prioritize it within its
 				// category (public or private) for NodePort address selection.
@@ -517,15 +550,15 @@ func (n *nodeAddressController) getAddressesFromDevice(dev *Device, k8sIPv4, k8s
 					ipv4PrivateIndex = index
 				}
 			}
-			if ipv4PublicIndex < 0 && isPublic {
+			if eligible && ipv4PublicIndex < 0 && isPublic {
 				ipv4PublicIndex = index
 			}
-			if ipv4PrivateIndex < 0 && !isPublic {
+			if eligible && ipv4PrivateIndex < 0 && !isPublic {
 				ipv4PrivateIndex = index
 			}
 		}
 
-		if addr.Addr.Is6() && !addr.Addr.IsLinkLocalUnicast() {
+		if addr.Addr.Is6() && !addr.Addr.IsLinkLocalUnicast() && selectable {
 			if addr.Addr == k8sIPv6 {
 				// Address matches the K8s Node IP. Prioritize it within its
 				// category (public or private) for NodePort address selection.
@@ -539,10 +572,10 @@ func (n *nodeAddressController) getAddressesFromDevice(dev *Device, k8sIPv4, k8s
 					ipv6PrivateIndex = index
 				}
 			}
-			if ipv6PublicIndex < 0 && isPublic {
+			if eligible && ipv6PublicIndex < 0 && isPublic {
 				ipv6PublicIndex = index
 			}
-			if ipv6PrivateIndex < 0 && !isPublic {
+			if eligible && ipv6PrivateIndex < 0 && !isPublic {
 				ipv6PrivateIndex = index
 			}
 		}
@@ -552,7 +585,7 @@ func (n *nodeAddressController) getAddressesFromDevice(dev *Device, k8sIPv4, k8s
 		// by the logic following this loop.
 		nodePort := false
 		if len(n.Config.NodePortAddresses) > 0 {
-			nodePort = dev.Name != defaults.HostDevice && ip.PrefixesContains(n.Config.NodePortAddresses, addr.Addr)
+			nodePort = dev.Name != defaults.HostDevice && selectable && ip.PrefixesContains(n.Config.NodePortAddresses, addr.Addr)
 		}
 		addrs = append(addrs,
 			NodeAddress{
@@ -613,18 +646,27 @@ func showAddresses(addrs []NodeAddress) string {
 }
 
 // PreferredIPv6Address returns a non-link-local IPv6 address,
-// falling back to a link-local address when necessary.
+// falling back to a link-local address when necessary. A deprecated
+// non-link-local address is only returned if there is no other one.
 func PreferredIPv6Address(addrs []DeviceAddress) netip.Addr {
-	var ip netip.Addr
+	var deprecated, linkLocal netip.Addr
 	for _, addr := range addrs {
-		if addr.Addr.Is6() && !addr.Addr.IsUnspecified() {
-			ip = addr.Addr
-			if !ip.IsLinkLocalUnicast() {
-				break
-			}
+		if !addr.Addr.Is6() || addr.Addr.IsUnspecified() {
+			continue
+		}
+		switch {
+		case addr.Addr.IsLinkLocalUnicast():
+			linkLocal = addr.Addr
+		case !addr.Deprecated:
+			return addr.Addr
+		case !deprecated.IsValid():
+			deprecated = addr.Addr
 		}
 	}
-	return ip
+	if deprecated.IsValid() {
+		return deprecated
+	}
+	return linkLocal
 }
 
 // PreferredIPv4Address returns the first usable IPv4 address ordered by SortedAddresses.

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 //go:build linux
 
 package linux
@@ -455,6 +457,10 @@ func (dc *devicesController) processBatch(txn statedb.WriteTxn, batch map[int][]
 		// modifications to the device that would wake up watchers.
 		deviceUpdated := false
 
+		// Set to true if the viability of the device has to be rechecked
+		// although the device was not modified.
+		recheckSelected := false
+
 		for _, u := range updates {
 			switch u := u.(type) {
 			case netlink.AddrUpdate:
@@ -471,16 +477,27 @@ func (dc *devicesController) processBatch(txn statedb.WriteTxn, batch map[int][]
 				}
 				addr := deviceAddressFromAddrUpdate(u)
 				i := slices.IndexFunc(d.Addrs, func(a tables.DeviceAddress) bool { return a.Addr == addr.Addr })
+				// The device is only updated if its addresses change. The
+				// kernel also sends an update when only the lifetime of an
+				// address is extended, which happens every few seconds for
+				// an address with a short lifetime. Waking up the watchers
+				// of the device every time would be wasteful.
 				if u.NewAddr {
 					if i < 0 {
 						d.Addrs = append(d.Addrs, addr)
-					} else {
+						deviceUpdated = true
+					} else if d.Addrs[i] != addr {
 						d.Addrs[i] = addr
+						deviceUpdated = true
 					}
 				} else if i >= 0 {
 					d.Addrs = slices.Delete(d.Addrs, i, i+1)
+					deviceUpdated = true
 				}
-				deviceUpdated = true
+				// An address update is an occasion to notice that a selected
+				// device is not viable anymore, for instance because it lost
+				// its routes, whether the address has changed or not.
+				recheckSelected = true
 			case netlink.RouteUpdate:
 				if dc.deadLinkIndexes.Has(u.LinkIndex) {
 					// Ignore route updates for a device that has been removed
@@ -577,7 +594,7 @@ func (dc *devicesController) processBatch(txn statedb.WriteTxn, batch map[int][]
 		// Recheck the viability of the device after the updates have been applied.
 		// Since route changes may cause device to be selected (e.g. veth device that
 		// has default route), always recheck viability if device is not selected.
-		if deviceUpdated || !d.Selected {
+		if deviceUpdated || recheckSelected || !d.Selected {
 			oldSelected := d.Selected
 			oldReason := d.NotSelectedReason
 			d.Selected, d.NotSelectedReason = dc.isSelectedDevice(d, txn)

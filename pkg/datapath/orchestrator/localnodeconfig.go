@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package orchestrator
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"strconv"
 	"strings"
 
@@ -36,6 +39,20 @@ import (
 	"github.com/cilium/cilium/pkg/svcrouteconfig"
 	wgTypes "github.com/cilium/cilium/pkg/wireguard/types"
 )
+
+// datapathNodeAddresses returns the node addresses the datapath makes use of:
+// the primary addresses, which are the candidates for BPF masquerading, and the
+// NodePort addresses.
+//
+// The other addresses of the node are left out of the configuration, as every
+// change to the configuration reinitializes the datapath. An address which is
+// added to or removed from the node at runtime, without becoming a primary or
+// a NodePort address, does not change anything for the datapath.
+func datapathNodeAddresses(addrs iter.Seq2[tables.NodeAddress, statedb.Revision]) []tables.NodeAddress {
+	return statedb.Collect(statedb.Filter(addrs, func(addr tables.NodeAddress) bool {
+		return addr.Primary || addr.NodePort
+	}))
+}
 
 // newLocalNodeConfig constructs LocalNodeConfiguration from the global agent
 // data sources.
@@ -225,7 +242,7 @@ func newLocalNodeConfig(
 		ServiceLoopbackIPv4:            localNode.Local.ServiceLoopbackIPv4,
 		ServiceLoopbackIPv6:            localNode.Local.ServiceLoopbackIPv6,
 		Devices:                        nativeDevices,
-		NodeAddresses:                  statedb.Collect(nodeAddrsIter),
+		NodeAddresses:                  datapathNodeAddresses(nodeAddrsIter),
 		DirectRoutingDevice:            directRoutingDevice,
 		LoadBalancerRSS:                lbRSSCfg,
 		DeriveMasqIPAddrFromDevice:     masqInterface,

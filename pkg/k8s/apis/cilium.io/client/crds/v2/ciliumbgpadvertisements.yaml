@@ -63,6 +63,7 @@ spec:
                       - CiliumPodIPPool
                       - Service
                       - Interface
+                      - EgressGateway
                       type: string
                     attributes:
                       description: |-
@@ -160,7 +161,8 @@ spec:
                     selector:
                       description: |-
                         Selector is a label selector to select objects of the type specified by AdvertisementType.
-                        For the PodCIDR AdvertisementType it is not applicable. For other advertisement types,
+                        For the PodCIDR AdvertisementType it is not applicable. For the EgressGateway AdvertisementType
+                        it selects CiliumEgressGatewayPolicy objects. For other advertisement types,
                         if not specified, no objects of the type specified by AdvertisementType are selected for advertisement.
                       properties:
                         matchExpressions:
