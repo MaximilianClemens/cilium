@@ -1,3 +1,6 @@
+..
+    This file was not reviewed by a human before submission.
+
 .. _next_release_required_changes:
 
 |NEXT_RELEASE| Upgrade Notes
@@ -84,6 +87,10 @@ Informational Notes
   link cache refreshed every 15 seconds. New interfaces get their name in
   flows right away. Once an interface is deleted, flows show its ifindex
   instead of its name right away, rather than up to 15 seconds later.
+* Deprecated IP addresses, which have a preferred lifetime of zero, are no
+  longer selected as the primary or NodePort address of a network device if
+  the device has another address of the same family that is not deprecated.
+  The Kubernetes node IP is still selected.
 
 Changes to Features
 ~~~~~~~~~~~~~~~~~~~
