@@ -1,3 +1,4 @@
+{{- /* This file was not reviewed by a human before submission. */ -}}
 {{- if and .Values.agent (not .Values.preflight.enabled) .Values.rbac.create .Values.rbac.admissionPolicies.agent.create }}
 {{- /*
 For any permissions granted by the agent's ClusterRole, keep this file in sync with
@@ -17,7 +18,7 @@ metadata:
   {{- with .Values.commonLabels }}
   labels:
     app.kubernetes.io/part-of: cilium
-    helm.sh/chart: {{ include "cilium.chart" . }}
+    helm.sh/chart: {{ include "cilium.chart" $ }}
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
@@ -63,7 +64,7 @@ metadata:
   {{- with .Values.commonLabels }}
   labels:
     app.kubernetes.io/part-of: cilium
-    helm.sh/chart: {{ include "cilium.chart" . }}
+    helm.sh/chart: {{ include "cilium.chart" $ }}
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
@@ -85,7 +86,7 @@ metadata:
   {{- with .Values.commonLabels }}
   labels:
     app.kubernetes.io/part-of: cilium
-    helm.sh/chart: {{ include "cilium.chart" . }}
+    helm.sh/chart: {{ include "cilium.chart" $ }}
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
@@ -117,7 +118,7 @@ metadata:
   {{- with .Values.commonLabels }}
   labels:
     app.kubernetes.io/part-of: cilium
-    helm.sh/chart: {{ include "cilium.chart" . }}
+    helm.sh/chart: {{ include "cilium.chart" $ }}
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
