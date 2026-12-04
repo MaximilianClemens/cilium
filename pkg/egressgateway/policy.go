@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package egressgateway
 
 import (
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"net/netip"
 	"slices"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/cilium/cilium/pkg/datapath/linux/route"
 	"github.com/cilium/cilium/pkg/datapath/linux/safenetlink"
 	"github.com/cilium/cilium/pkg/datapath/tables"
+	egwTables "github.com/cilium/cilium/pkg/egressgateway/tables"
 	k8sConst "github.com/cilium/cilium/pkg/k8s/apis/cilium.io"
 	v2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
 	slim_metav1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/apis/meta/v1"
@@ -32,6 +36,21 @@ type policyGatewayConfig struct {
 	nodeSelector *policyTypes.LabelSelector
 	iface        string
 	egressIP     netip.Addr
+}
+
+// gatewayState is the state of a gateway of a policy that is exposed through
+// the egress gateways table.
+type gatewayState struct {
+	// activeNode is the name of the node acting as gateway
+	activeNode string
+	// gatewayIP is the IP of the node acting as gateway
+	gatewayIP netip.Addr
+	// role is the role of the local node
+	role egwTables.GatewayRole
+	// iface is the interface of the local node holding the egress IP
+	iface string
+	// status describes why the gateway is not operational
+	status string
 }
 
 // gatewayConfig is the gateway configuration derived at runtime from a policy.
@@ -72,6 +91,13 @@ type PolicyConfig struct {
 	matchedEndpoints  map[endpointID]*endpointMetadata
 	v4Needed          bool
 	v6Needed          bool
+
+	// labels are the labels of the policy
+	labels map[string]string
+
+	// gatewayStates holds the state of each of the gateways in
+	// policyGwConfigs, in the same order.
+	gatewayStates []gatewayState
 }
 
 // PolicyID includes policy name and namespace
@@ -121,8 +147,12 @@ func (config *policyGatewayConfig) selectsNodeAsGateway(node nodeTypes.Node) boo
 
 func (config *PolicyConfig) regenerateGatewayConfig(manager *Manager) {
 	config.gatewayConfigs = make([]gatewayConfig, 0, len(config.policyGwConfigs))
+	config.gatewayStates = make([]gatewayState, len(config.policyGwConfigs))
 
-	for _, policyGwc := range config.policyGwConfigs {
+	for i, policyGwc := range config.policyGwConfigs {
+		state := &config.gatewayStates[i]
+		state.role = egwTables.GatewayRoleNone
+
 		gwc := gatewayConfig{
 			egressIP4: netip.IPv4Unspecified(),
 			egressIP6: netip.IPv6Unspecified(),
@@ -139,8 +169,14 @@ func (config *PolicyConfig) regenerateGatewayConfig(manager *Manager) {
 				continue
 			}
 			gwc.gatewayIP = addr
+			state.activeNode = node.Name
+			state.gatewayIP = addr
 
 			if node.IsLocal() {
+				// The local node is the gateway, whether it is able to
+				// select the egress IP or not.
+				state.role = egwTables.GatewayRoleActive
+
 				err := gwc.deriveFromPolicyGatewayConfig(manager, &policyGwc, config.v4Needed, config.v6Needed)
 				if err != nil {
 					manager.logger.Error(
@@ -150,6 +186,9 @@ func (config *PolicyConfig) regenerateGatewayConfig(manager *Manager) {
 						logfields.Interface, policyGwc.iface,
 						logfields.EgressIP, policyGwc.egressIP,
 					)
+					state.status = err.Error()
+				} else {
+					state.iface = gwc.ifaceName
 				}
 			}
 
@@ -157,6 +196,7 @@ func (config *PolicyConfig) regenerateGatewayConfig(manager *Manager) {
 		}
 
 		if gwc.gatewayIP == GatewayNotFoundIPv4 {
+			state.status = "no gateway node found"
 			continue
 		}
 
@@ -552,6 +592,7 @@ func ParseCEGP(cegp *v2.CiliumEgressGatewayPolicy) (*PolicyConfig, error) {
 		policyGwConfigs:   policyGwConfigs,
 		v4Needed:          v4Needed,
 		v6Needed:          v6Needed,
+		labels:            maps.Clone(cegp.Labels),
 		id: types.NamespacedName{
 			Name: name,
 		},

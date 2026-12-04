@@ -1,3 +1,6 @@
+..
+    This file was not reviewed by a human before submission.
+
 .. only:: not (epub or latex or html)
 
     WARNING: You are looking at unreleased Cilium documentation.
@@ -567,6 +570,20 @@ whether the agent on the gateway node has picked it up as a node address:
     Address          NodePort   Primary   DeviceName
     [...]
     a.b.c.d          false      false     ethX
+
+Each agent also lists the gateways of all the policies in the
+``egress-gateways`` table, as seen from its node. ``ActiveNode`` and
+``GatewayIP`` show the node that acts as gateway. The ``Role`` is ``active`` on
+that node and ``none`` on all the other nodes. The ``Status`` column shows why
+a gateway is not operational, for example because no node matches the
+``nodeSelector``, or because the agent on the gateway node failed to select
+the egress IP.
+
+.. code-block:: shell-session
+
+    $ kubectl -n kube-system exec <cilium-pod-on-gateway-node> -- cilium-dbg shell -- db/show egress-gateways
+    Policy          Index   EgressIP     ActiveNode   GatewayIP       Role     Interface   Status
+    egress-sample   0       192.0.2.10   node2        192.168.60.12   active   eth1
 
 If the egress list shown does not contain entries as expected to match your
 policy, check that the pod(s) and egress node are labeled correctly to match

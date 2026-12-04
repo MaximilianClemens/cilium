@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package egressgateway
 
 import (
@@ -24,6 +26,7 @@ import (
 	"github.com/cilium/cilium/pkg/datapath/linux/sysctl"
 	"github.com/cilium/cilium/pkg/datapath/tables"
 	"github.com/cilium/cilium/pkg/datapath/tunnel"
+	egwTables "github.com/cilium/cilium/pkg/egressgateway/tables"
 	"github.com/cilium/cilium/pkg/identity"
 	identityCache "github.com/cilium/cilium/pkg/identity/cache"
 	"github.com/cilium/cilium/pkg/k8s"
@@ -151,6 +154,13 @@ type Manager struct {
 	db            *statedb.DB
 	deviceTable   statedb.Table[*tables.Device]
 	nodeAddrTable statedb.Table[tables.NodeAddress]
+
+	// gatewayTable exposes the state of the gateways of all the policies.
+	gatewayTable statedb.RWTable[*egwTables.Gateway]
+
+	// gatewayTableInitialized marks the gateway table as initialized. It is
+	// nil once the table has been initialized.
+	gatewayTableInitialized func(statedb.WriteTxn)
 }
 
 type Params struct {
@@ -173,6 +183,7 @@ type Params struct {
 	DB            *statedb.DB
 	DeviceTable   statedb.Table[*tables.Device]
 	NodeAddrTable statedb.Table[tables.NodeAddress]
+	GatewayTable  statedb.RWTable[*egwTables.Gateway]
 
 	Lifecycle cell.Lifecycle
 }
@@ -231,7 +242,16 @@ func newEgressGatewayManager(p Params) (*Manager, error) {
 		db:                            p.DB,
 		deviceTable:                   p.DeviceTable,
 		nodeAddrTable:                 p.NodeAddrTable,
+		gatewayTable:                  p.GatewayTable,
 		nodesAddresses2Labels:         make(map[string]map[string]string),
+	}
+
+	if manager.gatewayTable != nil {
+		// The readers of the table can tell a node without any gateway from a
+		// node which does not know its gateways yet.
+		txn := manager.db.WriteTxn(manager.gatewayTable)
+		manager.gatewayTableInitialized = manager.gatewayTable.RegisterInitializer(txn, "egress-gateway-manager")
+		txn.Commit()
 	}
 
 	t, err := trigger.NewTrigger(trigger.Parameters{
@@ -805,6 +825,7 @@ func (manager *Manager) reconcileLocked() {
 
 	if manager.eventBitmapIsSet(eventK8sSyncDone, eventAddPolicy, eventDeletePolicy, eventUpdateNode, eventDeleteNode) {
 		manager.regenerateGatewayConfigs()
+		manager.updateGatewayTableLocked()
 
 		// Sysctl updates are handled by a reconciler, with the initial update attempting to wait some time
 		// for a synchronous reconciliation. Thus these updates are already resilient so in case of failure
@@ -832,4 +853,67 @@ func (manager *Manager) reconcileLocked() {
 	manager.eventsBitmap = 0
 
 	manager.reconciliationEventsCount.Add(1)
+}
+
+// updateGatewayTableLocked exposes the state of the gateways of all the
+// policies through the egress gateways table.
+func (manager *Manager) updateGatewayTableLocked() {
+	if manager.gatewayTable == nil {
+		return
+	}
+
+	desired := make(map[egwTables.GatewayKey]*egwTables.Gateway)
+	for _, config := range manager.policyConfigs {
+		for i := range config.policyGwConfigs {
+			policyGwc := &config.policyGwConfigs[i]
+			gw := &egwTables.Gateway{
+				PolicyName:   config.id.Name,
+				Index:        i,
+				PolicyLabels: config.labels,
+				EgressIP:     policyGwc.egressIP,
+				Role:         egwTables.GatewayRoleNone,
+			}
+			if i < len(config.gatewayStates) {
+				state := &config.gatewayStates[i]
+				gw.ActiveNode = state.activeNode
+				gw.GatewayIP = state.gatewayIP
+				gw.Role = state.role
+				gw.Interface = state.iface
+				gw.Status = state.status
+			}
+			desired[egwTables.GatewayKey{PolicyName: gw.PolicyName, Index: gw.Index}] = gw
+		}
+	}
+
+	txn := manager.db.WriteTxn(manager.gatewayTable)
+	defer txn.Abort()
+
+	changed := false
+
+	// The first update initializes the table.
+	if manager.gatewayTableInitialized != nil {
+		manager.gatewayTableInitialized(txn)
+		manager.gatewayTableInitialized = nil
+		changed = true
+	}
+
+	for gw := range manager.gatewayTable.All(txn) {
+		key := egwTables.GatewayKey{PolicyName: gw.PolicyName, Index: gw.Index}
+		want, ok := desired[key]
+		switch {
+		case !ok:
+			manager.gatewayTable.Delete(txn, gw)
+			changed = true
+		case gw.Equal(want):
+			delete(desired, key)
+		}
+	}
+	for _, gw := range desired {
+		manager.gatewayTable.Insert(txn, gw)
+		changed = true
+	}
+
+	if changed {
+		txn.Commit()
+	}
 }
