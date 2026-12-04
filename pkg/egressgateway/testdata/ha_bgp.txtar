@@ -1,4 +1,4 @@
-#! --enable-egress-gateway-ha --egress-gateway-ha-lease-duration=6s --egress-gateway-ha-renew-deadline=1500ms --egress-gateway-ha-retry-period=500ms --egress-gateway-reconciliation-trigger-interval=100ms
+#! --enable-egress-gateway-ha --egress-gateway-ha-lease-duration=15s --egress-gateway-ha-renew-deadline=10s --egress-gateway-ha-retry-period=500ms --egress-gateway-reconciliation-trigger-interval=100ms
 
 # This file was not reviewed by a human before submission.
 
@@ -86,7 +86,7 @@ address=2001:db8:100::10 device=cilium_egw_ha
 source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=198.51.100.10 egress_ifindex=0 gateway_ip=172.18.0.3
 -- policymap.expected.2 --
 source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=198.51.100.10 egress_ifindex=0 gateway_ip=172.18.0.3
-source_ip=10.244.3.91 dest_cidr=192.0.2.0 egress_ip=0.0.0.0 egress_ifindex=0 gateway_ip=0.0.0.0
+source_ip=10.244.3.91 dest_cidr=192.0.2.0 egress_ip=0.0.0.0 egress_ifindex=0 gateway_ip=172.18.0.3
 source_ip=10.244.3.91 dest_cidr=203.0.113.0 egress_ip=198.51.100.11 egress_ifindex=0 gateway_ip=172.18.0.3
 source_ip=fd00:10:244:3::9c94 dest_cidr=:: egress_ip=2001:db8:100::10 egress_ifindex=0 gateway_ip=172.18.0.3
 -- ciliumnode1.yaml --

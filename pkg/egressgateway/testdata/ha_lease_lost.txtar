@@ -29,7 +29,10 @@ db/cmp --timeout=10s egress-gateways gateways.expected.lost
 egress/ha-addresses addresses.actual
 * empty addresses.actual
 
-# Matching traffic is dropped.
+# Matching traffic is dropped. The other nodes keep sending it to the local
+# node until another node has taken over: the policy must not tell the
+# datapath that there is no gateway, as it would then forward that traffic
+# with its source address left as it is.
 egress/policy-maps-dump policymap.actual
 * cmp policymap.actual policymap.expected.lost
 
@@ -58,7 +61,7 @@ address=198.51.100.10 device=cilium_egw_ha
 -- policymap.expected.active --
 source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=198.51.100.10 egress_ifindex=0 gateway_ip=172.18.0.3
 -- policymap.expected.lost --
-source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=0.0.0.0 egress_ifindex=0 gateway_ip=0.0.0.0
+source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=0.0.0.0 egress_ifindex=0 gateway_ip=172.18.0.3
 -- ciliumnode1.yaml --
 apiVersion: cilium.io/v2
 kind: CiliumNode

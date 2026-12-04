@@ -1,4 +1,4 @@
-#! --enable-egress-gateway-ha --egress-gateway-ha-lease-duration=6s --egress-gateway-ha-renew-deadline=1500ms --egress-gateway-ha-retry-period=500ms --egress-gateway-reconciliation-trigger-interval=100ms
+#! --enable-egress-gateway-ha --egress-gateway-ha-lease-duration=15s --egress-gateway-ha-renew-deadline=10s --egress-gateway-ha-retry-period=500ms --egress-gateway-reconciliation-trigger-interval=100ms
 
 # This file was not reviewed by a human before submission.
 
@@ -21,7 +21,10 @@ db/cmp --timeout=10s egress-gateways gateways.expected.none
 # egress IP must not keep the other nodes from becoming the active gateway.
 ! k8s/get leases kube-system/cilium-egw-ha-egress-gateway-in-true-c6eb3b2316
 
-# Matching traffic is dropped for as long as there is no active gateway.
+# Matching traffic is dropped for as long as there is no active gateway. The
+# policy points to the local node without an egress IP: this makes the datapath
+# drop the traffic of the local endpoints as well as the traffic another node
+# might still send to the local node.
 egress/policy-maps-dump policymap.actual
 * cmp policymap.actual policymap.expected.none
 
@@ -79,7 +82,7 @@ policy2   0       198.51.100.11   BGP                             none          
 -- addresses.expected --
 address=198.51.100.10 device=cilium_egw_ha
 -- policymap.expected.none --
-source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=0.0.0.0 egress_ifindex=0 gateway_ip=0.0.0.0
+source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=0.0.0.0 egress_ifindex=0 gateway_ip=172.18.0.3
 -- policymap.expected.node2 --
 source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=0.0.0.0 egress_ifindex=0 gateway_ip=172.18.0.4
 -- policymap.expected.active --

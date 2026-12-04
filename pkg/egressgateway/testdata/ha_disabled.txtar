@@ -28,7 +28,7 @@ Policy    Index   EgressIP      Mode   ActiveNode   GatewayIP    Role     Interf
 policy1   0       192.0.2.100   L2                               none                         highly available egress gateways are not enabled
 policy2   0       192.0.2.2            localnode1   172.18.0.3   active   eth0
 -- policymap.expected --
-source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=0.0.0.0 egress_ifindex=0 gateway_ip=0.0.0.0
+source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=0.0.0.0 egress_ifindex=0 gateway_ip=172.18.0.3
 source_ip=10.244.3.91 dest_cidr=203.0.113.0 egress_ip=192.0.2.2 egress_ifindex=0 gateway_ip=172.18.0.3
 -- ciliumnode1.yaml --
 apiVersion: cilium.io/v2

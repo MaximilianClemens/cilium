@@ -28,6 +28,7 @@ import (
 	"github.com/cilium/cilium/pkg/policy"
 	"github.com/cilium/cilium/pkg/policy/api"
 	policyTypes "github.com/cilium/cilium/pkg/policy/types"
+	"github.com/cilium/cilium/pkg/time"
 )
 
 // policyGatewayConfig is the internal representation of an egress gateway,
@@ -100,6 +101,9 @@ type PolicyConfig struct {
 
 	// labels are the labels of the policy
 	labels map[string]string
+
+	// creationTimestamp is the time at which the policy has been created
+	creationTimestamp time.Time
 
 	// gatewayStates holds the state of each of the gateways in
 	// policyGwConfigs, in the same order.
@@ -230,12 +234,44 @@ func (config *PolicyConfig) regenerateGatewayConfig(manager *Manager) {
 	}
 
 	if len(config.gatewayConfigs) == 0 {
-		config.gatewayConfigs = append(config.gatewayConfigs, gatewayConfig{
-			egressIP4: netip.IPv4Unspecified(),
-			egressIP6: netip.IPv6Unspecified(),
-			gatewayIP: GatewayNotFoundIPv4,
-		})
+		config.gatewayConfigs = append(config.gatewayConfigs, config.noGatewayConfig(manager))
 	}
+}
+
+// noGatewayConfig returns the gateway configuration of a policy which does
+// not have any usable gateway.
+func (config *PolicyConfig) noGatewayConfig(manager *Manager) gatewayConfig {
+	gwc := gatewayConfig{
+		egressIP4: netip.IPv4Unspecified(),
+		egressIP6: netip.IPv6Unspecified(),
+		gatewayIP: GatewayNotFoundIPv4,
+	}
+
+	if !config.isHighlyAvailable() {
+		return gwc
+	}
+
+	// Without a gateway, the datapath drops the matching traffic of the local
+	// endpoints, but forwards the one received from other nodes with its
+	// source address left as it is. The other nodes may still consider the
+	// local node to be the active node of a highly available gateway: they
+	// may not have noticed yet that it gave up, or it may be named by a lease
+	// it did not get to release. The traffic they send has to be dropped
+	// instead of leaving the cluster with the address of the endpoint.
+	//
+	// This is what the datapath does on a gateway node without an egress IP,
+	// for the traffic of the local endpoints as well.
+	localNode := manager.localNodeLocked()
+	if localNode == nil {
+		return gwc
+	}
+	if addr := localNode.GetNodeIP(false); addr.IsValid() {
+		gwc.gatewayIP = addr
+		gwc.egressIP4 = EgressIPNotFoundIPv4
+		gwc.egressIP6 = EgressIPNotFoundIPv6
+	}
+
+	return gwc
 }
 
 func deviceGetPrimaryAddresses(manager *Manager, iface string) (netip.Addr, netip.Addr) {
@@ -511,7 +547,15 @@ func parseEgressGateway(egressGateway *v2.EgressGateway) (*policyGatewayConfig, 
 			return nil, fmt.Errorf("failed to parse egress IP %s: %w", egressGateway.EgressIP, err)
 		}
 
-		policyGwc.egressIP = addr
+		// An IPv4-mapped IPv6 address is the IPv4 address it maps.
+		policyGwc.egressIP = addr.Unmap()
+	}
+
+	// The egress IP of a highly available gateway is assigned to a device
+	// and announced to the network.
+	if ha != nil && !policyGwc.egressIP.IsGlobalUnicast() {
+		return nil, fmt.Errorf("egress IP %s of a highly available gateway must be a unicast address "+
+			"which is neither a loopback nor a link-local address", policyGwc.egressIP)
 	}
 
 	return policyGwc, nil
@@ -625,6 +669,7 @@ func ParseCEGP(cegp *v2.CiliumEgressGatewayPolicy) (*PolicyConfig, error) {
 		v4Needed:          v4Needed,
 		v6Needed:          v6Needed,
 		labels:            maps.Clone(cegp.Labels),
+		creationTimestamp: cegp.CreationTimestamp.Time,
 		id: types.NamespacedName{
 			Name: name,
 		},

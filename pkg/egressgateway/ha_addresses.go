@@ -27,6 +27,10 @@ var haAnnounceRepeatDelays = []time.Duration{
 	2 * time.Second,
 }
 
+// haStatusBindDelayed is the status of an egress IP which is not assigned to
+// the active node yet, see bindNotBeforeLocked.
+const haStatusBindDelayed = "egress IP is not assigned yet: its previous gateway node may still be using it"
+
 // haAddressOps are the operations used to assign the egress IPs of highly
 // available gateways to the devices of the local node.
 type haAddressOps interface {
@@ -131,6 +135,9 @@ type haBinding struct {
 	ifName  string
 	ifIndex int
 
+	// leaseName is the name of the lease the egress IP is assigned under.
+	leaseName string
+
 	// egressViaDevice is true if the egress traffic has to leave through
 	// the device the egress IP is assigned to.
 	egressViaDevice bool
@@ -155,8 +162,8 @@ func (ha *haManager) addressLifetime(renewStart time.Time) time.Duration {
 // other ones. It returns true if the outcome differs from the previous one.
 func (ha *haManager) syncBindingsLocked() bool {
 	type desiredBinding struct {
-		addr       *haAddress
-		renewStart time.Time
+		addr    *haAddress
+		elector *haElector
 	}
 
 	desired := make(map[netip.Addr]desiredBinding)
@@ -167,18 +174,21 @@ func (ha *haManager) syncBindingsLocked() bool {
 		}
 
 		for ip, addr := range g.addrs {
-			desired[ip] = desiredBinding{addr: addr, renewStart: e.renewStart}
+			desired[ip] = desiredBinding{addr: addr, elector: e}
 		}
 	}
 
 	changed := false
 
 	// Remove the addresses first: an address may have to move from one
-	// device to another.
+	// device to another. An address which has moved to another group is
+	// removed as well, even if the local node is the active node of both
+	// groups: it is not covered by the lease it has been assigned under
+	// anymore.
 	for ip, b := range ha.bindings {
 		d, ok := desired[ip]
-		if ok && ha.addressLifetime(d.renewStart) >= time.Second && d.addr.mode == b.mode &&
-			d.addr.ifErr == "" && d.addr.ifIndex == b.ifIndex {
+		if ok && d.elector.leaseName == b.leaseName && ha.addressLifetime(d.elector.renewStart) >= time.Second &&
+			d.addr.mode == b.mode && d.addr.ifErr == "" && d.addr.ifIndex == b.ifIndex {
 			continue
 		}
 		ha.unbindLocked(b)
@@ -186,10 +196,32 @@ func (ha *haManager) syncBindingsLocked() bool {
 	}
 
 	for ip, d := range desired {
-		prevBinding, prevErr := ha.bindings[ip], d.addr.bindErr
-		d.addr.bindErr = ha.bindLocked(d.addr, d.renewStart)
-		if ha.bindings[ip] != prevBinding || d.addr.bindErr != prevErr {
+		prev, prevErr := ha.bindings[ip], d.addr.bindErr
+		var prevBinding haBinding
+		if prev != nil {
+			prevBinding = *prev
+		}
+
+		d.addr.bindErr = ha.bindLocked(d.addr, d.elector)
+
+		cur := ha.bindings[ip]
+		if cur != prev || d.addr.bindErr != prevErr {
 			changed = true
+		} else if cur != nil && (cur.ifName != prevBinding.ifName || cur.egressViaDevice != prevBinding.egressViaDevice) {
+			changed = true
+		}
+	}
+
+	for ip := range ha.bindErrs {
+		if _, ok := desired[ip]; !ok {
+			delete(ha.bindErrs, ip)
+		}
+	}
+
+	now := time.Now()
+	for leaseName, until := range ha.unremoved {
+		if !now.Before(until) {
+			delete(ha.unremoved, leaseName)
 		}
 	}
 
@@ -197,13 +229,13 @@ func (ha *haManager) syncBindingsLocked() bool {
 }
 
 // bindLocked assigns an egress IP to a device of the local node, or extends
-// its lifetime if it is already assigned. The lease of the group of the
-// egress IP has last been renewed at the given point in time. It returns the
-// reason why the egress IP could not be assigned, if any.
-func (ha *haManager) bindLocked(addr *haAddress, renewStart time.Time) string {
+// its lifetime if it is already assigned. The local node is the active node
+// of the group of the egress IP, according to the given election. It returns
+// the reason why the egress IP could not be assigned, if any.
+func (ha *haManager) bindLocked(addr *haAddress, e *haElector) string {
 	ip := addr.addr
 
-	if ha.addressLifetime(renewStart) < time.Second {
+	if ha.addressLifetime(e.renewStart) < time.Second {
 		// The lease has not been renewed for too long to safely keep the
 		// address. It is assigned again on the next renewal.
 		return "egress IP is not assigned: the lease is about to expire"
@@ -214,24 +246,42 @@ func (ha *haManager) bindLocked(addr *haAddress, renewStart time.Time) string {
 	}
 	ifName, ifIndex := addr.ifName, addr.ifIndex
 
-	// A binding to another device has been removed by the caller.
+	// A binding to another device or under another lease has been removed by
+	// the caller.
 	b := ha.bindings[ip]
+
+	if b == nil && time.Now().Before(ha.bindNotBeforeLocked(ip, e)) {
+		// The next renewal of the lease tries again.
+		return haStatusBindDelayed
+	}
 
 	// The lifetime is computed right before it is applied: it is relative to
 	// the point in time at which the kernel processes the request.
 	now := time.Now()
-	lifetime := ha.addressLifetime(renewStart)
+	lifetime := ha.addressLifetime(e.renewStart)
 	if err := ha.addressOps.ReplaceAddress(ifIndex, ip, lifetime); err != nil {
-		ha.logger.Error("Failed to assign egress IP",
-			logfields.Error, err,
-			logfields.EgressIP, ip,
-			logfields.Device, ifName,
-		)
+		reason := fmt.Sprintf("failed to assign egress IP to %s: %s", ifName, err)
+
+		// The next renewal of the lease tries again: only log the error once.
+		if ha.bindErrs[ip] != reason {
+			ha.bindErrs[ip] = reason
+			ha.logger.Error("Failed to assign egress IP",
+				logfields.Error, err,
+				logfields.EgressIP, ip,
+				logfields.Device, ifName,
+			)
+		}
+
 		if b != nil {
 			ha.unbindLocked(b)
 		}
-		return fmt.Sprintf("failed to assign egress IP to %s: %s", ifName, err)
+		return reason
 	}
+	delete(ha.bindErrs, ip)
+
+	// The egress traffic has to leave through the device the egress IP is
+	// assigned to if the policy asks for that device.
+	egressViaDevice := addr.mode == v2.EgressGatewayHAModeL2 && addr.iface != ""
 
 	if b != nil {
 		// The address has been removed by the kernel if its lifetime could
@@ -239,6 +289,8 @@ func (ha *haManager) bindLocked(addr *haAddress, renewStart time.Time) string {
 		// it in the meantime.
 		expired := now.After(b.validUntil)
 		b.validUntil = now.Add(lifetime)
+		b.ifName = ifName
+		b.egressViaDevice = egressViaDevice
 		if expired && b.mode == v2.EgressGatewayHAModeL2 {
 			ha.announce(b)
 		}
@@ -250,7 +302,8 @@ func (ha *haManager) bindLocked(addr *haAddress, renewStart time.Time) string {
 		mode:            addr.mode,
 		ifName:          ifName,
 		ifIndex:         ifIndex,
-		egressViaDevice: addr.mode == v2.EgressGatewayHAModeL2 && addr.iface != "",
+		leaseName:       e.leaseName,
+		egressViaDevice: egressViaDevice,
 		validUntil:      now.Add(lifetime),
 	}
 	ha.bindings[ip] = b
@@ -280,6 +333,12 @@ func (ha *haManager) unbindLocked(b *haBinding) {
 			logfields.EgressIP, b.addr,
 			logfields.Device, b.ifName,
 		)
+
+		// The lease must not be released for as long as the address is
+		// assigned, see release.
+		if b.validUntil.After(ha.unremoved[b.leaseName]) {
+			ha.unremoved[b.leaseName] = b.validUntil
+		}
 		return
 	}
 

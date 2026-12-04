@@ -57,6 +57,15 @@ type haElector struct {
 	// renewal of the lease has been started. The local node is guaranteed to
 	// hold the lease until the lease duration after this point.
 	renewStart time.Time
+
+	// foreignHolder is true if the lease was held by another node when it
+	// has last been read.
+	foreignHolder bool
+
+	// bindNotBefore is the point in time before which the egress IPs of the
+	// group must not be assigned although the local node holds the lease, as
+	// its previous holder may still be using them.
+	bindNotBefore time.Time
 }
 
 // haElectorRun is a single attempt of an elector to acquire and hold the
@@ -77,7 +86,7 @@ type haLeaseLock struct {
 	resourcelock.Interface
 
 	onRead  func(record *resourcelock.LeaderElectionRecord)
-	onWrite func(start time.Time, record resourcelock.LeaderElectionRecord)
+	onWrite func(start time.Time, record resourcelock.LeaderElectionRecord, created bool)
 }
 
 func (l *haLeaseLock) Get(ctx context.Context) (*resourcelock.LeaderElectionRecord, []byte, error) {
@@ -93,7 +102,7 @@ func (l *haLeaseLock) Create(ctx context.Context, record resourcelock.LeaderElec
 	if err := l.Interface.Create(ctx, record); err != nil {
 		return err
 	}
-	l.onWrite(start, record)
+	l.onWrite(start, record, true)
 	return nil
 }
 
@@ -102,7 +111,7 @@ func (l *haLeaseLock) Update(ctx context.Context, record resourcelock.LeaderElec
 	if err := l.Interface.Update(ctx, record); err != nil {
 		return err
 	}
-	l.onWrite(start, record)
+	l.onWrite(start, record, false)
 	return nil
 }
 
@@ -233,15 +242,16 @@ func (e *haElector) runOnce(lock resourcelock.Interface) {
 // onLeaseRead is called after the lease has been read from the API server,
 // which only happens when the local node is not the undisputed holder.
 func (e *haElector) onLeaseRead(record *resourcelock.LeaderElectionRecord) {
-	if record.HolderIdentity == "" || record.HolderIdentity == e.identity {
-		return
-	}
-
 	ha := e.ha
 	m := ha.manager
 
 	m.Lock()
 	defer m.Unlock()
+
+	e.foreignHolder = record.HolderIdentity != "" && record.HolderIdentity != e.identity
+	if !e.foreignHolder {
+		return
+	}
 
 	// The lease is held by another node. If the local node is still active,
 	// for instance because the lease has been deleted and created again, it
@@ -257,7 +267,7 @@ func (e *haElector) onLeaseRead(record *resourcelock.LeaderElectionRecord) {
 
 // onLeaseWritten is called after the lease has been created or updated by
 // the local node.
-func (e *haElector) onLeaseWritten(start time.Time, record resourcelock.LeaderElectionRecord) {
+func (e *haElector) onLeaseWritten(start time.Time, record resourcelock.LeaderElectionRecord, created bool) {
 	ha := e.ha
 	m := ha.manager
 
@@ -269,6 +279,20 @@ func (e *haElector) onLeaseWritten(start time.Time, record resourcelock.LeaderEl
 		return
 	}
 
+	if created && e.deletedUnderHolderLocked() {
+		// The lease was held by another node, and it did not exist anymore:
+		// it has been deleted. Unlike a holder whose lease has expired or
+		// which has released it, the previous holder does not know yet that
+		// it has to stop using the egress IPs. It only does for sure once the
+		// lease it has last renewed would have expired.
+		e.bindNotBefore = time.Now().Add(ha.config.EgressGatewayHALeaseDuration)
+		ha.logger.Warn("The lease of a highly available egress gateway has been deleted while it was held by another node, "+
+			"the egress IPs are assigned once that node has given them up",
+			logfields.Name, e.leaseName,
+		)
+	}
+
+	e.foreignHolder = false
 	e.held = true
 	e.renewStart = start
 
@@ -279,6 +303,29 @@ func (e *haElector) onLeaseWritten(start time.Time, record resourcelock.LeaderEl
 		m.setEventBitmap(eventUpdateHA)
 		m.reconciliationTrigger.TriggerWithReason("egress IP assignment changed")
 	}
+}
+
+// deletedUnderHolderLocked returns true if the lease, which has just been
+// created by the local node, has been held by another node before.
+func (e *haElector) deletedUnderHolderLocked() bool {
+	ha := e.ha
+
+	// The lease as it has last been read by the election.
+	if e.foreignHolder {
+		return true
+	}
+
+	// The lease as it has last been observed: either the deletion has not
+	// been observed yet, or it has been observed a moment ago.
+	if lease, ok := ha.leases[e.leaseName]; ok && lease.holder != "" && lease.holder != e.identity {
+		return true
+	}
+	if deleted, ok := ha.deletedLeases[e.leaseName]; ok && deleted.holder != e.identity &&
+		time.Since(deleted.at) < ha.config.EgressGatewayHALeaseDuration {
+		return true
+	}
+
+	return false
 }
 
 func (e *haElector) onStartedLeading(ctx context.Context, run *haElectorRun) {
@@ -342,9 +389,20 @@ func (e *haElector) release(lock *haLeaseLock) {
 	m.Lock()
 	held := e.held
 	e.held = false
+	unremoved := time.Now().Before(ha.unremoved[e.leaseName])
 	m.Unlock()
 
 	if !held {
+		return
+	}
+
+	if unremoved {
+		// Another node would take over right away, while the local node is
+		// still using an egress IP.
+		ha.logger.Warn("Not releasing the egress gateway lease as an egress IP could not be removed, "+
+			"another node takes over once the lease has expired",
+			logfields.Name, e.leaseName,
+		)
 		return
 	}
 
