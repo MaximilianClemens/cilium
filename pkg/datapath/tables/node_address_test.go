@@ -1222,6 +1222,24 @@ func TestPreferredIPv6Address(t *testing.T) {
 			},
 			want: netip.MustParseAddr("2600:1900:4001:2a1:0:2::"),
 		},
+		{
+			name: "deprecated_global_first",
+			addrs: []DeviceAddress{
+				{Addr: netip.MustParseAddr("2001:db8::2"), Deprecated: true},
+				{Addr: netip.MustParseAddr("fe80::1")},
+				{Addr: netip.MustParseAddr("2001:db8::1")},
+			},
+			want: netip.MustParseAddr("2001:db8::1"),
+		},
+		{
+			name: "deprecated_global_only",
+			addrs: []DeviceAddress{
+				{Addr: netip.MustParseAddr("fe80::1")},
+				{Addr: netip.MustParseAddr("2001:db8::2"), Deprecated: true},
+				{Addr: netip.MustParseAddr("2001:db8::3"), Deprecated: true},
+			},
+			want: netip.MustParseAddr("2001:db8::2"),
+		},
 	}
 
 	for _, tt := range tests {
