@@ -7,6 +7,7 @@ package egressgateway
 
 import (
 	"context"
+	"slices"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,8 +18,14 @@ import (
 	"github.com/cilium/cilium/pkg/time"
 )
 
-// haReleaseTimeout is the maximum amount of time spent releasing a lease.
-const haReleaseTimeout = 5 * time.Second
+const (
+	// haReleaseTimeout is the maximum amount of time spent releasing a lease.
+	haReleaseTimeout = 5 * time.Second
+
+	// haDeferredHolder stands for the holder of a lease which is not held by
+	// anyone, as seen by a node which defers its acquisition.
+	haDeferredHolder = "(deferred)"
+)
 
 // haElector takes part in the election of the active node of a group of
 // highly available gateways on behalf of the local node.
@@ -27,6 +34,7 @@ const haReleaseTimeout = 5 * time.Second
 // Manager.
 type haElector struct {
 	ha        *haManager
+	group     string
 	leaseName string
 	identity  string
 
@@ -81,23 +89,65 @@ type haElectorRun struct {
 }
 
 // haLeaseLock wraps a lease lock to get notified about the state of the lease
-// as seen by the API server.
+// as seen by the API server, and to defer to the other nodes.
+//
+// The election does not know about priorities: the first node which notices
+// that the lease is free acquires it. A node which is not able to assign all
+// the egress IPs of the group has to leave the lease to the nodes which are,
+// if there are any. This is done by showing such a node a lease which stays
+// held for longer than it actually is, see haDeferredRecord: the other nodes
+// get to acquire the lease first, and the node still acquires it if none of
+// them does.
+//
+// It is only used by a single goroutine at a time.
 type haLeaseLock struct {
 	resourcelock.Interface
 
 	onRead  func(record *resourcelock.LeaderElectionRecord)
 	onWrite func(start time.Time, record resourcelock.LeaderElectionRecord, created bool)
+
+	// deferred returns true if the local node has to leave the lease to the
+	// other nodes. It is called after onRead.
+	deferred func() bool
+
+	// releasedDelay and expiredDelay are the amounts of time for which the
+	// local node defers the acquisition of a lease which has been released,
+	// or does not exist, and of one which has expired.
+	releasedDelay time.Duration
+	expiredDelay  time.Duration
+
+	// missing is true if the lease did not exist when it has last been read,
+	// while the election has been told that it does.
+	missing bool
 }
 
 func (l *haLeaseLock) Get(ctx context.Context) (*resourcelock.LeaderElectionRecord, []byte, error) {
+	l.missing = false
+
 	record, raw, err := l.Interface.Get(ctx)
-	if err == nil {
+	switch {
+	case err == nil:
 		l.onRead(record)
+	case apierrors.IsNotFound(err):
+		// The election creates the lease right away, unless the local node
+		// has to defer to the other nodes.
+		record, raw = nil, nil
+	default:
+		return nil, nil, err
 	}
-	return record, raw, err
+
+	if !l.deferred() {
+		return record, raw, err
+	}
+
+	l.missing = record == nil
+	record, raw = haDeferredRecord(record, raw, l.Identity(), l.releasedDelay, l.expiredDelay)
+	return record, raw, nil
 }
 
 func (l *haLeaseLock) Create(ctx context.Context, record resourcelock.LeaderElectionRecord) error {
+	l.missing = false
+
 	start := time.Now()
 	if err := l.Interface.Create(ctx, record); err != nil {
 		return err
@@ -107,6 +157,11 @@ func (l *haLeaseLock) Create(ctx context.Context, record resourcelock.LeaderElec
 }
 
 func (l *haLeaseLock) Update(ctx context.Context, record resourcelock.LeaderElectionRecord) error {
+	if l.missing {
+		// The election acquires a lease which does not exist.
+		return l.Create(ctx, record)
+	}
+
 	start := time.Now()
 	if err := l.Interface.Update(ctx, record); err != nil {
 		return err
@@ -115,20 +170,64 @@ func (l *haLeaseLock) Update(ctx context.Context, record resourcelock.LeaderElec
 	return nil
 }
 
-// startElectorLocked makes the local node take part in the election for the
-// given lease.
-func (ha *haManager) startElectorLocked(leaseName string) {
+// haDeferredRecord returns the election record, and its raw form, which is
+// shown instead of the given one to a node which has to leave the lease to
+// the other nodes. The given record is nil if the lease does not exist.
+//
+// The election takes a lease once its holder has not renewed it for the
+// duration found in the record, counted from the point in time at which the
+// election has first seen the record. A lease which has been released has no
+// holder, it is taken right away. The returned record makes the lease last
+// longer: for releasedDelay if it is not held by anyone, and for expiredDelay
+// on top of its duration if it is.
+//
+// A lease which is held by the local node itself, from a previous election,
+// is no exception: the local node waits for it to expire like the other
+// nodes, instead of carrying on with it.
+func haDeferredRecord(record *resourcelock.LeaderElectionRecord, raw []byte, identity string,
+	releasedDelay, expiredDelay time.Duration) (*resourcelock.LeaderElectionRecord, []byte) {
+	// The duration of a lease is a number of seconds.
+	seconds := func(d time.Duration) int {
+		return int((d + time.Second - 1) / time.Second)
+	}
+
+	var deferred resourcelock.LeaderElectionRecord
+	if record != nil {
+		deferred = *record
+	}
+
+	switch deferred.HolderIdentity {
+	case "":
+		deferred.HolderIdentity = haDeferredHolder
+		deferred.LeaseDurationSeconds = seconds(releasedDelay)
+	case identity:
+		deferred.HolderIdentity = haDeferredHolder
+		deferred.LeaseDurationSeconds += seconds(expiredDelay)
+	default:
+		deferred.LeaseDurationSeconds += seconds(expiredDelay)
+	}
+
+	// The election notices that the lease has changed by comparing the raw
+	// records: the one of a lease which is deferred to must differ from the
+	// one of the same lease when it is not, as they do not last equally long.
+	return &deferred, append(slices.Clone(raw), haDeferredHolder...)
+}
+
+// startElectorLocked makes the local node take part in the election of the
+// active node of the given group.
+func (ha *haManager) startElectorLocked(g *haGroup) {
 	ctx, cancel := context.WithCancel(ha.ctx)
 	e := &haElector{
 		ha:        ha,
-		leaseName: leaseName,
+		group:     g.key,
+		leaseName: g.leaseName,
 		identity:  ha.manager.localNodeLocked().Name,
 		ctx:       ctx,
 		cancel:    cancel,
 		done:      make(chan struct{}),
-		previous:  ha.draining[leaseName],
+		previous:  ha.draining[g.leaseName],
 	}
-	ha.electors[leaseName] = e
+	ha.electors[g.leaseName] = e
 
 	ha.wg.Go(e.run)
 }
@@ -176,8 +275,11 @@ func (e *haElector) run() {
 				haLeaseLabel: "true",
 			},
 		},
-		onRead:  e.onLeaseRead,
-		onWrite: e.onLeaseWritten,
+		onRead:        e.onLeaseRead,
+		onWrite:       e.onLeaseWritten,
+		deferred:      e.deferred,
+		releasedDelay: haDeferReleasedRetries * ha.config.EgressGatewayHARetryPeriod,
+		expiredDelay:  haDeferExpiredRetries * ha.config.EgressGatewayHARetryPeriod,
 	}
 
 	for e.ctx.Err() == nil {
@@ -263,6 +365,24 @@ func (e *haElector) onLeaseRead(record *resourcelock.LeaderElectionRecord) {
 			e.current.cancel()
 		}
 	}
+}
+
+// deferred returns true if the local node has to leave the lease to the other
+// nodes for now: it does not hold the lease, and it is not able to assign all
+// the egress IPs of the group.
+func (e *haElector) deferred() bool {
+	ha := e.ha
+	m := ha.manager
+
+	m.Lock()
+	defer m.Unlock()
+
+	if e.held {
+		return false
+	}
+
+	g := ha.groups[e.group]
+	return g != nil && g.degraded
 }
 
 // onLeaseWritten is called after the lease has been created or updated by
@@ -409,7 +529,8 @@ func (e *haElector) release(lock *haLeaseLock) {
 	ctx, cancel := context.WithTimeout(context.Background(), haReleaseTimeout)
 	defer cancel()
 
-	record, _, err := lock.Get(ctx)
+	// The lease as it is, not the way the election is shown it.
+	record, _, err := lock.Interface.Get(ctx)
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			ha.logger.Warn("Failed to release the egress gateway lease, another node takes over once it has expired",

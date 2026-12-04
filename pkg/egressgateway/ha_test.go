@@ -886,6 +886,7 @@ func newTestHAManager(t *testing.T, policies ...haTestPolicy) *haManager {
 		groups:                make(map[string]*haGroup),
 		entries:               make(map[haEntryKey]*haEntry),
 		owners:                make(map[netip.Addr]haAddressOwner),
+		assignable:            make(map[haAssignableKey]struct{}),
 	}
 }
 
@@ -1114,6 +1115,7 @@ func TestHAManager_resolveCandidacy(t *testing.T) {
 		addrs      []*haAddress
 
 		wantCandidate bool
+		wantDegraded  bool
 		wantStatus    string
 	}{
 		{
@@ -1150,14 +1152,16 @@ func TestHAManager_resolveCandidacy(t *testing.T) {
 			wantStatus: noDevice,
 		},
 		{
-			// The egress IP most likely can't be assigned on any node. The
-			// other gateways of the group must keep working.
+			// The egress IP may not be assignable on any node. The other
+			// gateways of the group must keep working, on a node which is
+			// able to serve all the egress IPs if there is one.
 			name: "no device for one of the egress IPs",
 			addrs: []*haAddress{
 				usable,
 				{ifErr: unconnected},
 			},
 			wantCandidate: true,
+			wantDegraded:  true,
 		},
 		{
 			name: "no device for any of the egress IPs",
@@ -1205,9 +1209,75 @@ func TestHAManager_resolveCandidacy(t *testing.T) {
 
 			ha.resolveCandidacyLocked(g, localNode)
 			assert.Equal(t, tt.wantCandidate, g.candidate)
+			assert.Equal(t, tt.wantDegraded, g.degraded)
 			assert.Equal(t, tt.wantStatus, g.status)
 		})
 	}
+}
+
+// A node gives up a group when it loses the ability to assign one of its
+// egress IPs, but not because of an egress IP it never could assign.
+func TestHAManager_trackAssignable(t *testing.T) {
+	const unconnected = "no interface connected to the network found"
+
+	var (
+		ip1 = netip.MustParseAddr("192.0.2.10")
+		ip2 = netip.MustParseAddr("198.51.100.10")
+		ip3 = netip.MustParseAddr("203.0.113.10")
+	)
+
+	ha := newTestHAManager(t)
+
+	// reconcile tells the manager about a group with the given egress IPs,
+	// some of which can't be assigned on the local node, and returns whether
+	// the local node gives up the group.
+	type address struct {
+		ip           netip.Addr
+		iface        string
+		unassignable bool
+	}
+	reconcile := func(selected bool, addrs ...address) bool {
+		g := &haGroup{key: "group", leaseName: "lease", selected: selected, addrs: make(map[netip.Addr]*haAddress)}
+		for _, a := range addrs {
+			addr := &haAddress{addr: a.ip, mode: v2.EgressGatewayHAModeL2, iface: a.iface}
+			if a.unassignable {
+				addr.ifErr = unconnected
+			}
+			g.addrs[a.ip] = addr
+		}
+		ha.groups = map[string]*haGroup{g.key: g}
+
+		ha.trackAssignableLocked()
+		return g.lost
+	}
+
+	// Nothing is known about the past of the egress IPs at first: an egress
+	// IP which can't be assigned has not been lost.
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2, unassignable: true}))
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2, unassignable: true}))
+
+	// Neither has the egress IP of a gateway which has just been added.
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2, unassignable: true}, address{ip: ip3, unassignable: true}))
+
+	// An egress IP which could be assigned is lost. The local node only gives
+	// up the group once.
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2}))
+	assert.True(t, reconcile(true, address{ip: ip1}, address{ip: ip2, unassignable: true}))
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2, unassignable: true}))
+
+	// The egress IP comes back, and it is lost again.
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2}))
+	assert.True(t, reconcile(true, address{ip: ip1}, address{ip: ip2, unassignable: true}))
+
+	// An egress IP whose gateway asks for another device has not been lost:
+	// it could not be assigned the way it has to be now.
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2}))
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2, iface: "eth9", unassignable: true}))
+
+	// Nothing is assigned on a node which is not selected.
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2}))
+	assert.False(t, reconcile(false, address{ip: ip1}, address{ip: ip2}))
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2, unassignable: true}))
 }
 
 func TestHAManager_addressLifetime(t *testing.T) {

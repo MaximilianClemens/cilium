@@ -97,6 +97,19 @@ const (
 	// haLeaseSyncWarningInterval is the time after which a warning is logged
 	// if the leases could not be listed.
 	haLeaseSyncWarningInterval = 30 * time.Second
+
+	// haDeferReleasedRetries and haDeferExpiredRetries are the numbers of
+	// retry periods by which a node which is not able to assign all the
+	// egress IPs of a group defers the acquisition of a lease which has been
+	// released, or has never existed, and of one which has expired.
+	//
+	// The other nodes try to acquire the lease at intervals of up to 2.2
+	// retry periods. They notice a lease which has been released on their
+	// next attempt. They may only notice on the one after the next that a
+	// lease has expired, as their view of the lease is as old as their
+	// previous attempt.
+	haDeferReleasedRetries = 3
+	haDeferExpiredRetries  = 5
 )
 
 var (
@@ -323,12 +336,20 @@ type haAddress struct {
 	ifErr string
 
 	// ifFailed is true if the device the address has to be assigned to is
-	// known, but can't be used. The local node then leaves the whole group
-	// to another node, see resolveCandidacyLocked.
+	// known, but can't be used. The local node then stays out of the
+	// election, see resolveCandidacyLocked.
 	ifFailed bool
 
 	// bindErr is the error of the last attempt to assign the address.
 	bindErr string
+}
+
+// haAssignableKey identifies an egress IP together with the way it is
+// assigned.
+type haAssignableKey struct {
+	addr  netip.Addr
+	mode  v2.EgressGatewayHAMode
+	iface string
 }
 
 // haAddressOwner is the group an egress IP belongs to.
@@ -369,6 +390,16 @@ type haGroup struct {
 
 	// candidate is true if the local node is able to act as gateway.
 	candidate bool
+
+	// degraded is true if the local node is a candidate which is not able to
+	// assign all the egress IPs of the group. It defers to the nodes which
+	// are, see haLeaseLock.
+	degraded bool
+
+	// lost is true if the local node has been able to assign an egress IP of
+	// the group which it is not able to assign anymore. It gives up the
+	// group for a node which is able to take over all the egress IPs.
+	lost bool
 
 	// status describes why the local node is not a candidate, or why no
 	// gateway is active.
@@ -444,6 +475,11 @@ type haManager struct {
 	// egress IPs moving from one group to another.
 	owners map[netip.Addr]haAddressOwner
 
+	// assignable are the egress IPs the local node has been able to assign
+	// as of the last reconciliation, in order to notice the ones it is not
+	// able to assign anymore.
+	assignable map[haAssignableKey]struct{}
+
 	// unremoved are the points in time until which an egress IP that could
 	// not be removed from the local node may stay assigned, indexed by the
 	// name of the lease it has been assigned under.
@@ -506,6 +542,7 @@ func newHAManager(p Params, manager *Manager) (*haManager, error) {
 		draining:              make(map[string]<-chan struct{}),
 		bindings:              make(map[netip.Addr]*haBinding),
 		owners:                make(map[netip.Addr]haAddressOwner),
+		assignable:            make(map[haAssignableKey]struct{}),
 		unremoved:             make(map[string]time.Time),
 		bindErrs:              make(map[netip.Addr]string),
 	}, nil
@@ -729,6 +766,7 @@ func (ha *haManager) reconcileLocked() {
 		}
 		ha.resolveCandidacyLocked(g, localNode)
 	}
+	ha.trackAssignableLocked()
 
 	for name, deleted := range ha.deletedLeases {
 		if time.Since(deleted.at) >= ha.config.EgressGatewayHALeaseDuration {
@@ -1061,6 +1099,7 @@ func (ha *haManager) interfacesChangedLocked(txn statedb.ReadTxn) bool {
 // gateway for the group.
 func (ha *haManager) resolveCandidacyLocked(g *haGroup, localNode *nodeTypes.Node) {
 	g.candidate = false
+	g.degraded = false
 	g.status = ""
 
 	if !g.selected {
@@ -1074,22 +1113,24 @@ func (ha *haManager) resolveCandidacyLocked(g *haGroup, localNode *nodeTypes.Nod
 
 	// All the egress IPs of a group are served by the same node. A node
 	// whose device for one of them is down, or which is not able to set up
-	// the device used in BGP mode, leaves the group to a node which is able
-	// to serve all of them.
+	// the device used in BGP mode, stays out of the election: the group is
+	// left to a node which is able to serve all the egress IPs.
 	//
 	// An egress IP the local node has no device for is another matter: this
-	// is most likely the case on all the nodes, for instance because the
-	// egress IP does not belong to any of the networks the nodes are
-	// connected to. Such an egress IP is not served, but it must not take
-	// down the other gateways of the group. The local node hence only stays
-	// out of the election if it is not able to serve any of the egress IPs.
-	var assignable bool
+	// may well be the case on all the nodes, for instance because the egress
+	// IP does not belong to any of the networks the nodes are connected to.
+	// Such an egress IP is not served, but it must not take down the other
+	// gateways of the group. The local node hence only stays out of the
+	// election if it is not able to assign any of the egress IPs. Otherwise
+	// it is degraded: it leaves the group to the nodes which are able to
+	// assign all the egress IPs, if there are any. See haLeaseLock and
+	// trackAssignableLocked.
+	var assignable int
 	var unassignable string
 	for _, ip := range slices.SortedFunc(maps.Keys(g.addrs), netip.Addr.Compare) {
-		addr := g.addrs[ip]
-		switch {
+		switch addr := g.addrs[ip]; {
 		case addr.ifErr == "":
-			assignable = true
+			assignable++
 		case addr.ifFailed:
 			g.status = addr.ifErr
 			return
@@ -1098,12 +1139,55 @@ func (ha *haManager) resolveCandidacyLocked(g *haGroup, localNode *nodeTypes.Nod
 		}
 	}
 
-	if !assignable {
+	if assignable == 0 {
 		g.status = unassignable
 		return
 	}
 
 	g.candidate = true
+	g.degraded = assignable < len(g.addrs)
+}
+
+// trackAssignableLocked notices the egress IPs which the local node has been
+// able to assign, and which it is not able to assign anymore: their device is
+// gone, for instance, or the local node has lost its route to their network.
+//
+// A node which can't assign an egress IP it never could assign keeps the
+// gateways it is active for, as this may well be the case on all the nodes. A
+// node which loses an egress IP gives up its group, as another node may still
+// be able to assign all of them: reconcileElectorsLocked starts the election
+// over, and the local node defers to the other nodes from then on.
+func (ha *haManager) trackAssignableLocked() {
+	assignable := make(map[haAssignableKey]struct{})
+
+	for _, g := range ha.groups {
+		g.lost = false
+		if !g.selected {
+			continue
+		}
+
+		for _, ip := range slices.SortedFunc(maps.Keys(g.addrs), netip.Addr.Compare) {
+			addr := g.addrs[ip]
+			key := haAssignableKey{addr: addr.addr, mode: addr.mode, iface: addr.iface}
+			if addr.ifErr == "" {
+				assignable[key] = struct{}{}
+				continue
+			}
+
+			if _, ok := ha.assignable[key]; !ok {
+				continue
+			}
+
+			g.lost = true
+			ha.logger.Warn("Local node is not able to assign the egress IP of a highly available egress gateway anymore",
+				logfields.EgressIP, addr.addr,
+				logfields.Reason, addr.ifErr,
+				logfields.Name, g.leaseName,
+			)
+		}
+	}
+
+	ha.assignable = assignable
 }
 
 // reconcileElectorsLocked starts the elections the local node is a candidate
@@ -1117,8 +1201,19 @@ func (ha *haManager) reconcileElectorsLocked() {
 	}
 
 	for leaseName, e := range ha.electors {
-		if _, ok := wanted[leaseName]; !ok {
+		g, ok := wanted[leaseName]
+		switch {
+		case !ok:
 			ha.logger.Info("Local node is not a candidate for highly available egress gateway anymore",
+				logfields.Name, leaseName,
+			)
+			ha.stopElectorLocked(e)
+		case g.lost:
+			// The election is started over: the lease is released if the
+			// local node holds it, and the local node only acquires it again
+			// if no other node does.
+			ha.logger.Info("Local node leaves highly available egress gateway to the nodes "+
+				"which are able to assign all its egress IPs",
 				logfields.Name, leaseName,
 			)
 			ha.stopElectorLocked(e)
@@ -1135,7 +1230,7 @@ func (ha *haManager) reconcileElectorsLocked() {
 				logfields.Name, leaseName,
 				logfields.Selector, g.key,
 			)
-			ha.startElectorLocked(leaseName)
+			ha.startElectorLocked(g)
 		}
 	}
 }
