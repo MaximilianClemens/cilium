@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package v2
 
 import (
@@ -86,11 +88,16 @@ type CiliumEgressGatewayPolicySpec struct {
 // given egress Gateway policy. In addition to that it also specifies the
 // configuration of said node (which egress IP or network interface should be
 // used to SNAT traffic).
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.highAvailability) || (has(self.egressIP) && self.egressIP.size() > 0)",message="highAvailability requires egressIP to be set"
+// +kubebuilder:validation:XValidation:rule="!has(self.highAvailability) || !has(self.interface) || self.interface.size() == 0",message="highAvailability can't be combined with interface"
 type EgressGateway struct {
 	// This is a label selector which selects the node that should act as
 	// egress gateway for the given policy.
 	// In case multiple nodes are selected, only the first one in the
-	// lexical ordering over the node names will be used.
+	// lexical ordering over the node names will be used, unless
+	// HighAvailability is set, in which case the selected nodes elect the
+	// active gateway among themselves.
 	// This field follows standard label selector semantics.
 	//
 	// +kubebuilder:validation:Required
@@ -131,6 +138,54 @@ type EgressGateway struct {
 	// +kubebuilder:validation:XValidation:rule="self == '' || isIP(self)",message="egressIP must be a valid IP address"
 	// +kubebuilder:validation:Optional
 	EgressIP string `json:"egressIP,omitempty"`
+
+	// HighAvailability makes this egress gateway highly available.
+	//
+	// When set, the Cilium agents running on the nodes matching the
+	// NodeSelector field elect a single active gateway among themselves,
+	// instead of picking the first node in lexical order. The active gateway
+	// assigns the EgressIP to one of its network interfaces, announces it to
+	// the network and gives it up again as soon as it stops being the active
+	// gateway. All other nodes redirect the matching egress traffic to
+	// whichever node is currently active.
+	//
+	// All highly available gateways sharing the same NodeSelector fail over
+	// together and are always active on the same node.
+	//
+	// Requires the EgressIP field to be set and the Interface field to be
+	// unset, as well as the agents to be running with the
+	// --enable-egress-gateway-ha option.
+	//
+	// +kubebuilder:validation:Optional
+	HighAvailability *EgressGatewayHighAvailability `json:"highAvailability,omitempty"`
+}
+
+// EgressGatewayHAMode defines how the egress IP of a highly available egress
+// gateway is assigned to the active gateway node and announced to the network.
+//
+// +kubebuilder:validation:Enum=BGP
+type EgressGatewayHAMode string
+
+const (
+	// EgressGatewayHAModeBGP assigns the egress IP to a dedicated dummy
+	// interface managed by Cilium. The egress IP is advertised by the BGP
+	// control plane when it is selected by a CiliumBGPAdvertisement of
+	// type EgressGateway.
+	EgressGatewayHAModeBGP EgressGatewayHAMode = "BGP"
+)
+
+// EgressGatewayHighAvailability is the configuration of a highly available
+// egress gateway.
+type EgressGatewayHighAvailability struct {
+	// Mode selects how the egress IP is assigned to the active gateway node
+	// and how it is announced to the network.
+	//
+	// "BGP" assigns the egress IP to a dummy interface managed by Cilium.
+	// The egress IP is advertised to BGP peers when the policy is selected
+	// by a CiliumBGPAdvertisement of type EgressGateway.
+	//
+	// +kubebuilder:validation:Required
+	Mode EgressGatewayHAMode `json:"mode"`
 }
 
 type EgressRule struct {

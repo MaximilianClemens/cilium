@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package defaults
 
 import (
@@ -34,6 +36,11 @@ const (
 
 	// VxlanDevice is a device of type 'vxlan', created by the agent.
 	VxlanDevice = "cilium_vxlan"
+
+	// EgressGatewayHADevice is a device of type 'dummy', created by the agent.
+	// It holds the egress IPs of the highly available egress gateways in BGP
+	// mode for which the node is the active gateway.
+	EgressGatewayHADevice = "cilium_egw_ha"
 
 	// CiliumK8sAnnotationPrefix is the prefix key for the annotations used in kubernetes.
 	CiliumK8sAnnotationPrefix = "cilium.io/"

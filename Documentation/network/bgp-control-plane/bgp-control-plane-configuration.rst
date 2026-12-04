@@ -1087,7 +1087,9 @@ Egress Gateway IPs
 The BGP control plane can advertise the egress IPs of
 :ref:`egress gateway <egress-gateway>` policies. An egress IP is only advertised
 by the node that currently acts as gateway for the policy, so that the return
-traffic reaches this node.
+traffic reaches this node. This is intended for
+:ref:`highly available egress gateways <egress-gateway-ha>` in ``BGP`` mode,
+where Cilium moves the egress IP between the gateway nodes.
 
 The egress IPs are advertised as exact routes (``/32`` or ``/128`` prefixes).
 Gateways without the ``egressIP`` field are not advertised.
@@ -1117,6 +1119,8 @@ or ``.matchExpressions``.
           matchLabels:
             egress-gateway: "true"
         egressIP: 192.0.2.10
+        highAvailability:
+          mode: BGP
 
 .. code-block:: yaml
 

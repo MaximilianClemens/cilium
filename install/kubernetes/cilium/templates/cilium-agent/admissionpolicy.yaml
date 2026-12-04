@@ -71,14 +71,31 @@ spec:
   policyName: cilium-agent-node-name
   validationActions: [Deny]
 
-{{- if.Values.l2announcements.enabled }}
+{{- /*
+The agent only uses leases for the features below. Their leases are identified
+by the prefix of their name.
+*/}}
+{{- $leaseNamePrefixes := list }}
+{{- if .Values.l2announcements.enabled }}
+  {{- $leaseNamePrefixes = append $leaseNamePrefixes "cilium-l2announce-" }}
+{{- end }}
+{{- if and .Values.egressGateway.enabled .Values.egressGateway.ha.enabled }}
+  {{- $leaseNamePrefixes = append $leaseNamePrefixes "cilium-egw-ha-" }}
+{{- end }}
+{{- if $leaseNamePrefixes }}
+{{- $leaseNameChecks := list }}
+{{- $leaseNameQuotedPrefixes := list }}
+{{- range $leaseNamePrefixes }}
+  {{- $leaseNameChecks = append $leaseNameChecks (printf "request.name.startsWith('%s')" .) }}
+  {{- $leaseNameQuotedPrefixes = append $leaseNameQuotedPrefixes (printf "'%s'" .) }}
+{{- end }}
 ---
 # Enforce that the cilium agent can only affect leases
-# that start with "cilium-l2announce-"
+# that start with one of the prefixes of its features
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
-  name: cilium-l2announce-lease-name
+  name: cilium-agent-lease-name
   {{- with .Values.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -102,15 +119,15 @@ spec:
     - name: cilium-agent-service-account
       expression: {{ printf "request.userInfo.username == 'system:serviceaccount:%s:%s'" ( include "cilium.namespace" . )  .Values.serviceAccounts.cilium.name | quote }}
   validations:
-    # require that the affected names have the correct prefix
-    - expression: "request.name.startsWith('cilium-l2announce-')"
-      message: "Cilium agent Lease names must start with 'cilium-l2announce-'."
+    # require that the affected names have one of the correct prefixes
+    - expression: {{ join " || " $leaseNameChecks | quote }}
+      message: {{ printf "Cilium agent Lease names must start with %s." (join " or " $leaseNameQuotedPrefixes) | quote }}
       reason: Invalid
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
-  name: cilium-l2announce-lease-name
+  name: cilium-agent-lease-name
   {{- with .Values.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -122,7 +139,7 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  policyName: cilium-l2announce-lease-name
+  policyName: cilium-agent-lease-name
   validationActions: [Deny]
   matchResources:
     namespaceSelector:

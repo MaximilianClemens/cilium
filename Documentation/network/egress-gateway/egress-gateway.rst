@@ -248,6 +248,8 @@ the ``nodeSelector`` field:
 
     In case multiple nodes are a match for the given set of labels, the
     first node in lexical ordering based on their name will be selected.
+    To let the matching nodes elect the gateway node and take over from each
+    other, see :ref:`egress-gateway-ha`.
 
 .. note::
 
@@ -426,6 +428,215 @@ For gateway nodes with multiple network interfaces, Cilium selects the egress
 network interface based on the node's routing setup
 (``ip route get <externalIP> from <egressIP>``).
 
+.. _egress-gateway-ha:
+
+Highly available egress gateways
+================================
+
+Without further configuration, the gateway node of a policy is the first node
+in lexical order that matches the ``nodeSelector``, and the egress IP has to be
+assigned to that node by other means. When the gateway node fails, the egress
+IP does not move to another node.
+
+A highly available egress gateway removes both limitations. The nodes that
+match the ``nodeSelector`` elect one active gateway node among themselves. The
+Cilium agent on the active node assigns the egress IP to the node and announces
+it to the network. When the active node fails, another node takes over the
+egress IP.
+
+Enable highly available egress gateways
+---------------------------------------
+
+The feature has to be enabled in addition to the egress gateway itself:
+
+.. tabs::
+    .. group-tab:: Helm
+
+        .. cilium-helm-upgrade::
+           :namespace: kube-system
+           :extra-args: --reuse-values
+           :set: egressGateway.ha.enabled=true
+
+    .. group-tab:: ConfigMap
+
+        .. code-block:: yaml
+
+            enable-egress-gateway-ha: true
+
+Restart the agent pods to make the change effective:
+
+.. code-block:: shell-session
+
+    $ kubectl rollout restart ds cilium -n kube-system
+
+The agents elect the active node with ``Lease`` resources in the namespace
+Cilium is installed in. The Helm chart grants the required permissions. If you
+manage RBAC manifests outside of Helm, allow the agents to ``get``, ``list``,
+``watch``, ``create``, ``update`` and ``delete`` the ``leases`` of the
+``coordination.k8s.io`` API group in that namespace.
+
+Configure a highly available gateway
+------------------------------------
+
+Set the ``highAvailability`` field of the gateway, and select with ``mode`` how
+the egress IP is announced:
+
+.. code-block:: yaml
+
+  egressGateway:
+    nodeSelector:
+      matchLabels:
+        egress-gateway: "true"
+    egressIP: 192.0.2.10
+    highAvailability:
+      mode: BGP
+
+The ``egressIP`` field is required and the ``interface`` field of the gateway
+cannot be used. The egress IP must be a unicast address that is neither a
+loopback nor a link-local address. Do not assign the egress IP to the nodes
+yourself: Cilium adds it to the active node and removes it again.
+
+The field is also available for the entries of the ``egressGateways`` list.
+
+BGP mode
+~~~~~~~~
+
+In ``BGP`` mode, the active node assigns the egress IP to the ``cilium_egw_ha``
+dummy interface, which Cilium creates. The egress IP is advertised to the BGP
+peers of the active node by the :ref:`BGP Control Plane <bgp_control_plane>`,
+when a ``CiliumBGPAdvertisement`` of type ``EgressGateway`` selects the policy.
+See :ref:`bgp-adverts-egress-gateway` for the configuration.
+
+This mode requires a kernel with support for dummy interfaces
+(``CONFIG_DUMMY``). A node on which Cilium is not able to create the interface
+cannot assign the egress IP, see :ref:`egress-gateway-ha-failover`.
+
+.. _egress-gateway-ha-failover:
+
+Failover
+--------
+
+The gateways with the same ``nodeSelector`` share a lease. They are active on
+the same node and fail over together.
+
+A node on which Cilium is not able to create the ``cilium_egw_ha`` interface
+does not take part in the election.
+
+The active node gives up the egress IPs in these cases:
+
+* When the agent stops, or the node does not match the ``nodeSelector``
+  anymore, the agent removes the egress IPs and releases the lease. Another
+  node takes over within a few seconds. This also happens when the agent
+  restarts, for example during an upgrade of Cilium.
+* When the node fails or loses the connection to the Kubernetes API server,
+  another node takes over once the lease has expired. With the default
+  settings this takes between 13 and 24 seconds.
+
+An agent that stops has to release its lease before its pod is killed. If the
+termination grace period of the agent pods is too short for that, the node is
+handled like a failed node: another node takes over once the lease has expired,
+unless the agent is running again by then. The default of the
+``terminationGracePeriodSeconds`` Helm value, one second, can be too short.
+
+Gateways with different ``nodeSelector`` fields are elected independently, even
+if the selectors match the same nodes.
+
+The egress IP is assigned with a limited lifetime, which the agent extends each
+time it renews the lease. If the agent is not able to renew the lease, the
+kernel removes the egress IP before another node can take over. This keeps two
+nodes from using the egress IP at the same time.
+
+While no node is active, the traffic that matches the policy is dropped.
+
+.. warning::
+
+    Changing the active node breaks existing egress connections, as with
+    gateways that are not highly available. See :gh-issue:`39245`.
+
+In ``BGP`` mode, the peers also have to stop sending return traffic to the node
+that was active before. A peer only notices a failed node once the hold timer
+has expired, which takes 90 seconds with the default settings, and keeps its
+routes even longer when graceful restart is enabled. Consider lower
+:ref:`timers <bgp_peer_configuration_timers>` for the peers of the gateway
+nodes.
+
+The timing of the election can be changed with the following options. The lease
+duration must be a whole number of seconds, and at least the sum of the renew
+deadline, the retry period and three seconds. The renew deadline must be
+greater than 1.2 times the retry period. The retry period must be at least 100
+milliseconds.
+
+====================================== ======================================= =======
+Agent option                           Helm value                              Default
+====================================== ======================================= =======
+``--egress-gateway-ha-lease-duration`` ``egressGateway.ha.leaseDuration``      15s
+``--egress-gateway-ha-renew-deadline`` ``egressGateway.ha.leaseRenewDeadline`` 10s
+``--egress-gateway-ha-retry-period``   ``egressGateway.ha.leaseRetryPeriod``   2s
+====================================== ======================================= =======
+
+Changes to policies and leases
+------------------------------
+
+An egress IP can only be used by gateways with the same ``nodeSelector``. If
+policies use the same egress IP with different selectors, Cilium serves the
+gateways that have the selector of the oldest of these policies, and reports
+the other ones in the ``Status`` column of the ``egress-gateways`` table.
+
+A lease only keeps the nodes of one ``nodeSelector`` from using an egress IP at
+the same time. The following changes move an egress IP to another lease. The
+new active node waits for one lease duration before it assigns the egress IP,
+as the previous active node may not have noticed the change yet. The traffic
+that matches the policy is dropped in the meantime.
+
+* The ``nodeSelector`` of a gateway is changed. To move a gateway to other
+  nodes without this interruption, change the labels of the nodes instead.
+* An egress IP is removed from a gateway and added to a gateway with another
+  ``nodeSelector`` within one lease duration.
+
+The same applies to a lease that is deleted while a node holds it. Do not
+delete the leases of active gateways.
+
+Limitations
+-----------
+
+* One node is active for all the gateways with the same ``nodeSelector``. The
+  traffic is not balanced between the gateway nodes.
+* The egress IP covers one address family. The traffic of the other address
+  family is dropped. To get a highly available egress IP for both address
+  families, create one policy per address family with the same
+  ``nodeSelector``.
+* The election only takes into account whether a node is able to renew its
+  lease and to assign the egress IP. A node stays active when it loses its BGP
+  sessions.
+* Each distinct ``nodeSelector`` has its own lease. With the default settings,
+  each node that it selects sends about one request every two seconds to the
+  Kubernetes API server for it. These requests count towards the client rate
+  limit of the agent, see the ``k8sClientRateLimit`` Helm value. Use the same
+  ``nodeSelector`` for gateways that can share their active node, and keep the
+  number of distinct selectors per node small.
+
+.. _egress-gateway-ha-verify:
+
+Verify the state
+----------------
+
+Each agent shows its view of the gateways in the ``egress-gateways`` table:
+
+.. code-block:: shell-session
+
+    $ kubectl -n kube-system exec <cilium-pod> -- cilium-dbg shell -- db/show egress-gateways
+    Policy          Index   EgressIP     Mode   ActiveNode   GatewayIP       Role      Interface       Lease                                             Status
+    egress-sample   0       192.0.2.10   BGP    node2        192.168.60.12   standby   cilium_egw_ha   cilium-egw-ha-egress-gateway-in-true-c6eb3b2316
+
+The ``Role`` is ``active`` on the active node, ``standby`` on the other nodes
+that take part in the election, and ``none`` on all other nodes. The ``Status``
+column shows why a node cannot act as gateway, or why the egress IP is not
+assigned. The leases can be listed as follows:
+
+.. code-block:: shell-session
+
+    $ kubectl -n kube-system get leases -l egress-gateway.cilium.io/ha-lease=true
+
 Testing the egress gateway feature
 ==================================
 
@@ -577,13 +788,14 @@ Each agent also lists the gateways of all the policies in the
 that node and ``none`` on all the other nodes. The ``Status`` column shows why
 a gateway is not operational, for example because no node matches the
 ``nodeSelector``, or because the agent on the gateway node failed to select
-the egress IP.
+the egress IP. See :ref:`egress-gateway-ha-verify` for the gateways that are
+highly available.
 
 .. code-block:: shell-session
 
     $ kubectl -n kube-system exec <cilium-pod-on-gateway-node> -- cilium-dbg shell -- db/show egress-gateways
-    Policy          Index   EgressIP     ActiveNode   GatewayIP       Role     Interface   Status
-    egress-sample   0       192.0.2.10   node2        192.168.60.12   active   eth1
+    Policy          Index   EgressIP     Mode   ActiveNode   GatewayIP       Role     Interface   Lease   Status
+    egress-sample   0       192.0.2.10          node2        192.168.60.12   active   eth1
 
 If the egress list shown does not contain entries as expected to match your
 policy, check that the pod(s) and egress node are labeled correctly to match
