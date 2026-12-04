@@ -267,25 +267,41 @@ func TestDevicesController_Restarts(t *testing.T) {
 
 }
 
-// TestDevicesController_AddressRefresh checks that a device is only updated
-// when its addresses change, and not when the kernel merely reports that the
-// lifetime of an address has been extended.
-func TestDevicesController_AddressRefresh(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+const (
+	// refreshTestIndex is the index of the device under test.
+	refreshTestIndex = 1
+	// refreshMarkerIndex is the index of the device used to wait for the
+	// controller, see devicesControllerUpdates.sync.
+	refreshMarkerIndex = 2
+)
 
-	var (
-		db           *statedb.DB
-		devicesTable statedb.Table[*tables.Device]
-	)
+// devicesControllerUpdates runs the devices controller against the address
+// and route updates sent by a test.
+type devicesControllerUpdates struct {
+	t   *testing.T
+	ctx context.Context
 
-	const (
-		testIndex   = 1
-		markerIndex = 2
-	)
+	db         *statedb.DB
+	devices    statedb.Table[*tables.Device]
+	routeTable statedb.Table[*tables.Route]
 
-	// The address updates sent to this channel are forwarded to the controller.
-	updates := make(chan netlink.AddrUpdate)
+	// The updates sent to these channels are forwarded to the controller.
+	addrs  chan netlink.AddrUpdate
+	routes chan netlink.RouteUpdate
+
+	// markers is the number of addresses of the marker device.
+	markers int
+}
+
+// newDevicesControllerUpdates starts the devices controller with the device
+// under test, which has the given flags.
+func newDevicesControllerUpdates(t *testing.T, ctx context.Context, rawFlags uint32) *devicesControllerUpdates {
+	f := &devicesControllerUpdates{
+		t:      t,
+		ctx:    ctx,
+		addrs:  make(chan netlink.AddrUpdate),
+		routes: make(chan netlink.RouteUpdate),
+	}
 
 	funcs := netlinkFuncs{
 		AddrList: func(link netlink.Link, family int) ([]netlink.Addr, error) {
@@ -300,14 +316,15 @@ func TestDevicesController_AddressRefresh(t *testing.T) {
 			return []netlink.Link{
 				&netlink.Dummy{
 					LinkAttrs: netlink.LinkAttrs{
-						Index:        testIndex,
+						Index:        refreshTestIndex,
 						Name:         "test",
 						HardwareAddr: []byte{1, 2, 3, 4, 5, 6},
+						RawFlags:     rawFlags,
 					},
 				},
 				&netlink.Dummy{
 					LinkAttrs: netlink.LinkAttrs{
-						Index:        markerIndex,
+						Index:        refreshMarkerIndex,
 						Name:         "marker",
 						HardwareAddr: []byte{2, 3, 4, 5, 6, 7},
 					},
@@ -324,7 +341,18 @@ func TestDevicesController_AddressRefresh(t *testing.T) {
 		RouteSubscribe: func(ch chan<- netlink.RouteUpdate, done <-chan struct{}, errorCallback func(error)) error {
 			go func() {
 				defer close(ch)
-				<-done
+				for {
+					select {
+					case <-done:
+						return
+					case u := <-f.routes:
+						select {
+						case <-done:
+							return
+						case ch <- u:
+						}
+					}
+				}
 			}()
 			return nil
 		},
@@ -335,7 +363,7 @@ func TestDevicesController_AddressRefresh(t *testing.T) {
 					select {
 					case <-done:
 						return
-					case u := <-updates:
+					case u := <-f.addrs:
 						select {
 						case <-done:
 							return
@@ -366,9 +394,10 @@ func TestDevicesController_AddressRefresh(t *testing.T) {
 	h := hive.New(
 		DevicesControllerCell,
 		cell.Provide(func() *netlinkFuncs { return &funcs }),
-		cell.Invoke(func(db_ *statedb.DB, devicesTable_ statedb.Table[*tables.Device]) {
-			db = db_
-			devicesTable = devicesTable_
+		cell.Invoke(func(db *statedb.DB, devices statedb.Table[*tables.Device], routes statedb.Table[*tables.Route]) {
+			f.db = db
+			f.devices = devices
+			f.routeTable = routes
 		}))
 
 	require.NoError(t, h.Start(tlog, ctx))
@@ -376,65 +405,112 @@ func TestDevicesController_AddressRefresh(t *testing.T) {
 		assert.NoError(t, h.Stop(tlog, context.Background()))
 	})
 
-	send := func(u netlink.AddrUpdate) {
-		t.Helper()
+	f.waitDevice(refreshTestIndex, "the device", func(dev *tables.Device) bool { return dev.Name == "test" })
+
+	return f
+}
+
+func (f *devicesControllerUpdates) sendAddr(u netlink.AddrUpdate) {
+	f.t.Helper()
+	select {
+	case f.addrs <- u:
+	case <-f.ctx.Done():
+		f.t.Fatal("Test timed out while sending an address update")
+	}
+}
+
+func (f *devicesControllerUpdates) sendRoute(u netlink.RouteUpdate) {
+	f.t.Helper()
+	select {
+	case f.routes <- u:
+	case <-f.ctx.Done():
+		f.t.Fatal("Test timed out while sending a route update")
+	}
+}
+
+// waitDevice waits until the given device fulfills the condition and returns
+// its revision.
+func (f *devicesControllerUpdates) waitDevice(index int, what string, cond func(dev *tables.Device) bool) statedb.Revision {
+	f.t.Helper()
+	for {
+		dev, rev, watch, found := f.devices.GetWatch(f.db.ReadTxn(), tables.DeviceByIndex(index))
+		if found && cond(dev) {
+			return rev
+		}
 		select {
-		case updates <- u:
-		case <-ctx.Done():
-			t.Fatal("Test timed out while sending an address update")
+		case <-f.ctx.Done():
+			f.t.Fatalf("Test timed out while waiting for %s, last seen: %v", what, dev)
+		case <-watch:
 		}
 	}
+}
 
-	// waitDevice waits until the given device fulfills the condition and
-	// returns its revision.
-	waitDevice := func(index int, what string, cond func(dev *tables.Device) bool) statedb.Revision {
-		t.Helper()
-		for {
-			dev, rev, watch, found := devicesTable.GetWatch(db.ReadTxn(), tables.DeviceByIndex(index))
-			if found && cond(dev) {
-				return rev
-			}
-			select {
-			case <-ctx.Done():
-				t.Fatalf("Test timed out while waiting for %s, last seen: %v", what, dev)
-			case <-watch:
-			}
+// waitRoutes waits until the device under test has the given number of
+// routes.
+func (f *devicesControllerUpdates) waitRoutes(count int) {
+	f.t.Helper()
+	for {
+		routes, watch := f.routeTable.ListWatch(f.db.ReadTxn(), tables.RoutesByLinkIndex(refreshTestIndex))
+		if len(statedb.Collect(routes)) == count {
+			return
+		}
+		select {
+		case <-f.ctx.Done():
+			f.t.Fatalf("Test timed out while waiting for the device to have %d routes", count)
+		case <-watch:
 		}
 	}
+}
 
-	// sync waits until the controller has processed all the address updates
-	// sent so far, by sending one more for another device and waiting for it
-	// to show up.
-	markers := 0
-	sync := func() {
-		t.Helper()
-		markers++
-		send(netlink.AddrUpdate{
-			LinkAddress: net.IPNet{IP: net.IPv4(192, 0, 2, byte(markers)), Mask: net.CIDRMask(32, 32)},
-			LinkIndex:   markerIndex,
-			NewAddr:     true,
-		})
-		waitDevice(markerIndex, "the marker address", func(dev *tables.Device) bool {
-			return len(dev.Addrs) == markers
-		})
+// sync waits until the controller has processed all the address updates sent
+// so far, by sending one more for another device and waiting for it to show
+// up.
+func (f *devicesControllerUpdates) sync() {
+	f.t.Helper()
+	f.markers++
+	f.sendAddr(netlink.AddrUpdate{
+		LinkAddress: net.IPNet{IP: net.IPv4(192, 0, 2, byte(f.markers)), Mask: net.CIDRMask(32, 32)},
+		LinkIndex:   refreshMarkerIndex,
+		NewAddr:     true,
+	})
+	f.waitDevice(refreshMarkerIndex, "the marker address", func(dev *tables.Device) bool {
+		return len(dev.Addrs) == f.markers
+	})
+}
+
+// device returns the device under test and its revision.
+func (f *devicesControllerUpdates) device() (*tables.Device, statedb.Revision) {
+	f.t.Helper()
+	dev, rev, found := f.devices.Get(f.db.ReadTxn(), tables.DeviceByIndex(refreshTestIndex))
+	require.True(f.t, found, "device not found")
+	return dev, rev
+}
+
+// addrUpdate returns an update for the address of the device under test.
+func (f *devicesControllerUpdates) addrUpdate(flags int, validLft int) netlink.AddrUpdate {
+	return netlink.AddrUpdate{
+		LinkAddress: net.IPNet{IP: net.IPv4(198, 51, 100, 1), Mask: net.CIDRMask(32, 32)},
+		LinkIndex:   refreshTestIndex,
+		Flags:       flags,
+		Scope:       unix.RT_SCOPE_UNIVERSE,
+		ValidLft:    validLft,
+		NewAddr:     true,
 	}
+}
+
+// TestDevicesController_AddressRefresh checks that a device is only updated
+// when its addresses change, and not when the kernel merely reports that the
+// lifetime of an address has been extended.
+func TestDevicesController_AddressRefresh(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	f := newDevicesControllerUpdates(t, ctx, 0)
 
 	revision := func() statedb.Revision {
 		t.Helper()
-		_, rev, found := devicesTable.Get(db.ReadTxn(), tables.DeviceByIndex(testIndex))
-		require.True(t, found, "device not found")
+		_, rev := f.device()
 		return rev
-	}
-
-	addrUpdate := func(flags int, validLft int) netlink.AddrUpdate {
-		return netlink.AddrUpdate{
-			LinkAddress: net.IPNet{IP: net.IPv4(198, 51, 100, 1), Mask: net.CIDRMask(32, 32)},
-			LinkIndex:   testIndex,
-			Flags:       flags,
-			Scope:       unix.RT_SCOPE_UNIVERSE,
-			ValidLft:    validLft,
-			NewAddr:     true,
-		}
 	}
 	hasAddr := func(deprecated bool) func(dev *tables.Device) bool {
 		return func(dev *tables.Device) bool {
@@ -445,38 +521,83 @@ func TestDevicesController_AddressRefresh(t *testing.T) {
 	}
 
 	// A new address updates the device.
-	waitDevice(testIndex, "the device", func(dev *tables.Device) bool { return dev.Name == "test" })
-	send(addrUpdate(unix.IFA_F_DEPRECATED, 10))
-	rev := waitDevice(testIndex, "the address", hasAddr(true))
+	f.sendAddr(f.addrUpdate(unix.IFA_F_DEPRECATED, 10))
+	rev := f.waitDevice(refreshTestIndex, "the address", hasAddr(true))
 
 	// Extending the lifetime of the address does not.
 	for range 3 {
-		send(addrUpdate(unix.IFA_F_DEPRECATED, 10))
-		sync()
+		f.sendAddr(f.addrUpdate(unix.IFA_F_DEPRECATED, 10))
+		f.sync()
 		require.Equal(t, rev, revision(), "device updated by an address refresh")
 	}
 
 	// A change of the address does.
-	send(addrUpdate(0, 10))
-	newRev := waitDevice(testIndex, "the updated address", hasAddr(false))
+	f.sendAddr(f.addrUpdate(0, 10))
+	newRev := f.waitDevice(refreshTestIndex, "the updated address", hasAddr(false))
 	require.Greater(t, newRev, rev, "device not updated by an address change")
 	rev = newRev
 
-	send(addrUpdate(0, 20))
-	sync()
+	f.sendAddr(f.addrUpdate(0, 20))
+	f.sync()
 	require.Equal(t, rev, revision(), "device updated by an address refresh")
 
 	// Removing the address does as well, but only once.
-	removed := addrUpdate(0, 0)
+	removed := f.addrUpdate(0, 0)
 	removed.NewAddr = false
-	send(removed)
-	newRev = waitDevice(testIndex, "the removal of the address", func(dev *tables.Device) bool {
+	f.sendAddr(removed)
+	newRev = f.waitDevice(refreshTestIndex, "the removal of the address", func(dev *tables.Device) bool {
 		return len(dev.Addrs) == 0
 	})
 	require.Greater(t, newRev, rev, "device not updated by the removal of an address")
 	rev = newRev
 
-	send(removed)
-	sync()
+	f.sendAddr(removed)
+	f.sync()
 	require.Equal(t, rev, revision(), "device updated by the removal of an unknown address")
+}
+
+// TestDevicesController_AddressRefreshSelection checks that the viability of
+// a selected device is still rechecked when the kernel reports that the
+// lifetime of one of its addresses has been extended, although the device is
+// not updated for it.
+func TestDevicesController_AddressRefreshSelection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	f := newDevicesControllerUpdates(t, ctx, unix.IFF_UP)
+
+	routeUpdate := func(msgType uint16) netlink.RouteUpdate {
+		return netlink.RouteUpdate{
+			Type: msgType,
+			Route: netlink.Route{
+				LinkIndex: refreshTestIndex,
+				Table:     unix.RT_TABLE_MAIN,
+				Family:    unix.AF_INET,
+				Scope:     unix.RT_SCOPE_LINK,
+				Dst:       &net.IPNet{IP: net.IPv4(198, 51, 100, 0), Mask: net.CIDRMask(24, 32)},
+			},
+		}
+	}
+	selected := func(selected bool) func(dev *tables.Device) bool {
+		return func(dev *tables.Device) bool {
+			return len(dev.Addrs) == 1 && dev.Selected == selected
+		}
+	}
+
+	// The device is selected once it has an address and a route.
+	f.sendRoute(routeUpdate(unix.RTM_NEWROUTE))
+	f.waitRoutes(1)
+	f.sendAddr(f.addrUpdate(0, 10))
+	f.waitDevice(refreshTestIndex, "the device to be selected", selected(true))
+
+	// A selected device is not rechecked when it loses its routes.
+	f.sendRoute(routeUpdate(unix.RTM_DELROUTE))
+	f.waitRoutes(0)
+	dev, _ := f.device()
+	require.True(t, dev.Selected, "device not selected anymore after a route update")
+
+	// It is the next time one of its addresses is reported, even if the
+	// address itself has not changed.
+	f.sendAddr(f.addrUpdate(0, 10))
+	f.waitDevice(refreshTestIndex, "the device not to be selected anymore", selected(false))
 }

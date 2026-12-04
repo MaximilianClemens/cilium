@@ -457,6 +457,10 @@ func (dc *devicesController) processBatch(txn statedb.WriteTxn, batch map[int][]
 		// modifications to the device that would wake up watchers.
 		deviceUpdated := false
 
+		// Set to true if the viability of the device has to be rechecked
+		// although the device was not modified.
+		recheckSelected := false
+
 		for _, u := range updates {
 			switch u := u.(type) {
 			case netlink.AddrUpdate:
@@ -491,6 +495,10 @@ func (dc *devicesController) processBatch(txn statedb.WriteTxn, batch map[int][]
 					d.Addrs = slices.Delete(d.Addrs, i, i+1)
 					deviceUpdated = true
 				}
+				// An address update is an occasion to notice that a selected
+				// device is not viable anymore, for instance because it lost
+				// its routes, whether the address has changed or not.
+				recheckSelected = true
 			case netlink.RouteUpdate:
 				if dc.deadLinkIndexes.Has(u.LinkIndex) {
 					// Ignore route updates for a device that has been removed
@@ -587,7 +595,7 @@ func (dc *devicesController) processBatch(txn statedb.WriteTxn, batch map[int][]
 		// Recheck the viability of the device after the updates have been applied.
 		// Since route changes may cause device to be selected (e.g. veth device that
 		// has default route), always recheck viability if device is not selected.
-		if deviceUpdated || !d.Selected {
+		if deviceUpdated || recheckSelected || !d.Selected {
 			oldSelected := d.Selected
 			oldReason := d.NotSelectedReason
 			d.Selected, d.NotSelectedReason = dc.isSelectedDevice(d, txn)
