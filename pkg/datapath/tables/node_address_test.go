@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package tables
 
 import (
@@ -326,6 +328,175 @@ var nodeAddressTests = []struct {
 		},
 		wantNodePort: []netip.Addr{
 			netip.MustParseAddr("2600:beef::2"),
+		},
+	},
+
+	{
+		// A deprecated address is not picked as long as there is a preferred
+		// one, even if it is a public address and the preferred one is not.
+		name: "prefer non-deprecated private over deprecated public",
+		addrs: []DeviceAddress{
+			{
+				Addr:       netip.MustParseAddr("1.1.1.1"), // public, but deprecated
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:  netip.MustParseAddr("10.0.0.1"), // private, preferred
+				Scope: RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:       netip.MustParseAddr("2600:beef::1"), // public, but deprecated
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:  netip.MustParseAddr("2001:db8::1"), // private, preferred
+				Scope: RT_SCOPE_UNIVERSE,
+			},
+		},
+		wantAddrs: []netip.Addr{
+			ciliumHostIP,
+			ciliumHostIPLinkScoped,
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("2600:beef::1"),
+			netip.MustParseAddr("2001:db8::1"),
+		},
+		wantPrimary: []netip.Addr{
+			ciliumHostIP,
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("2001:db8::1"),
+		},
+		wantNodePort: []netip.Addr{
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("2001:db8::1"),
+		},
+	},
+
+	{
+		// A deprecated address is not picked as long as there is a preferred
+		// one, even if it is a private address and the preferred one is not.
+		name: "prefer non-deprecated public over deprecated private",
+		addrs: []DeviceAddress{
+			{
+				Addr:       netip.MustParseAddr("10.0.0.1"), // private, but deprecated
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:  netip.MustParseAddr("1.1.1.1"), // public, preferred
+				Scope: RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:       netip.MustParseAddr("2001:db8::1"), // private, but deprecated
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:  netip.MustParseAddr("2600:beef::1"), // public, preferred
+				Scope: RT_SCOPE_UNIVERSE,
+			},
+		},
+		wantAddrs: []netip.Addr{
+			ciliumHostIP,
+			ciliumHostIPLinkScoped,
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("2001:db8::1"),
+			netip.MustParseAddr("2600:beef::1"),
+		},
+		wantPrimary: []netip.Addr{
+			ciliumHostIP,
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("2600:beef::1"),
+		},
+		wantNodePort: []netip.Addr{
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("2600:beef::1"),
+		},
+	},
+
+	{
+		// Deprecated addresses are picked if there is no preferred address of
+		// the same family. A link-local IPv6 address does not count as one.
+		name: "deprecated only",
+		addrs: []DeviceAddress{
+			{
+				Addr:       netip.MustParseAddr("10.0.0.1"),
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:       netip.MustParseAddr("1.1.1.1"),
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:       netip.MustParseAddr("2600:beef::1"),
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:  netip.MustParseAddr("fe80::1"),
+				Scope: RT_SCOPE_LINK,
+			},
+		},
+		wantAddrs: []netip.Addr{
+			ciliumHostIP,
+			ciliumHostIPLinkScoped,
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("2600:beef::1"),
+			netip.MustParseAddr("fe80::1"),
+		},
+		wantPrimary: []netip.Addr{
+			ciliumHostIP,
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("2600:beef::1"),
+		},
+		wantNodePort: []netip.Addr{
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("2600:beef::1"),
+		},
+	},
+
+	{
+		// The address families are independent of each other: a preferred
+		// address of one family does not keep the deprecated addresses of
+		// the other one from being picked.
+		name: "deprecated ipv4 with preferred ipv6",
+		addrs: []DeviceAddress{
+			{
+				Addr:       netip.MustParseAddr("10.0.0.1"),
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:       netip.MustParseAddr("2001:db8::1"),
+				Deprecated: true,
+				Scope:      RT_SCOPE_UNIVERSE,
+			},
+			{
+				Addr:  netip.MustParseAddr("2001:db8::2"),
+				Scope: RT_SCOPE_UNIVERSE,
+			},
+		},
+		wantAddrs: []netip.Addr{
+			ciliumHostIP,
+			ciliumHostIPLinkScoped,
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("2001:db8::1"),
+			netip.MustParseAddr("2001:db8::2"),
+		},
+		wantPrimary: []netip.Addr{
+			ciliumHostIP,
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("2001:db8::2"),
+		},
+		wantNodePort: []netip.Addr{
+			netip.MustParseAddr("10.0.0.1"),
+			netip.MustParseAddr("2001:db8::2"),
 		},
 	},
 }

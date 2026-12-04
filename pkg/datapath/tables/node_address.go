@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package tables
 
 import (
@@ -486,23 +488,46 @@ func (n *nodeAddressController) getAddressesFromDevice(dev *Device, k8sIPv4, k8s
 	ipv4PublicIndex, ipv4PrivateIndex := -1, -1
 	ipv6PublicIndex, ipv6PrivateIndex := -1, -1
 
-	// Do a first pass to pick the addresses.
-	for _, addr := range SortedAddresses(dev.Addrs) {
+	skipAddress := func(addr DeviceAddress) bool {
 		// We keep the scope-based address filtering as was introduced
 		// in 080857bdedca67d58ec39f8f96c5f38b22f6dc0b.
 		skip := addr.Scope > RouteScope(n.AddressScopeMax) || addr.Addr.IsLoopback()
 
 		// Always include LINK scope'd addresses for cilium_host device, regardless
 		// of what the maximum scope is.
-		skip = skip && !(dev.Name == defaults.HostDevice && addr.Scope == RT_SCOPE_LINK)
+		return skip && !(dev.Name == defaults.HostDevice && addr.Scope == RT_SCOPE_LINK)
+	}
 
-		if skip {
+	sortedAddrs := SortedAddresses(dev.Addrs)
+
+	// Deprecated addresses are about to go away, or are not meant to be used by
+	// the node itself. They are only picked as NodePort or primary address if the
+	// device has no preferred address of the same family.
+	hasPreferredIPv4, hasPreferredIPv6 := false, false
+	for _, addr := range sortedAddrs {
+		if addr.Deprecated || skipAddress(addr) {
+			continue
+		}
+		if addr.Addr.Is4() {
+			hasPreferredIPv4 = true
+		} else if !addr.Addr.IsLinkLocalUnicast() {
+			hasPreferredIPv6 = true
+		}
+	}
+
+	// Do a first pass to pick the addresses.
+	for _, addr := range sortedAddrs {
+		if skipAddress(addr) {
 			continue
 		}
 
 		// index to which this address is appended.
 		index := len(addrs)
 		isPublic := ip.IsPublicAddr(addr.Addr.AsSlice())
+		eligible := true
+		if addr.Deprecated && ((addr.Addr.Is4() && hasPreferredIPv4) || (addr.Addr.Is6() && hasPreferredIPv6)) {
+			eligible = false
+		}
 		if addr.Addr.Is4() {
 			if addr.Addr.Unmap() == k8sIPv4.Unmap() {
 				// Address matches the K8s Node IP. Prioritize it within its
@@ -517,10 +542,10 @@ func (n *nodeAddressController) getAddressesFromDevice(dev *Device, k8sIPv4, k8s
 					ipv4PrivateIndex = index
 				}
 			}
-			if ipv4PublicIndex < 0 && isPublic {
+			if eligible && ipv4PublicIndex < 0 && isPublic {
 				ipv4PublicIndex = index
 			}
-			if ipv4PrivateIndex < 0 && !isPublic {
+			if eligible && ipv4PrivateIndex < 0 && !isPublic {
 				ipv4PrivateIndex = index
 			}
 		}
@@ -539,10 +564,10 @@ func (n *nodeAddressController) getAddressesFromDevice(dev *Device, k8sIPv4, k8s
 					ipv6PrivateIndex = index
 				}
 			}
-			if ipv6PublicIndex < 0 && isPublic {
+			if eligible && ipv6PublicIndex < 0 && isPublic {
 				ipv6PublicIndex = index
 			}
-			if ipv6PrivateIndex < 0 && !isPublic {
+			if eligible && ipv6PrivateIndex < 0 && !isPublic {
 				ipv6PrivateIndex = index
 			}
 		}
