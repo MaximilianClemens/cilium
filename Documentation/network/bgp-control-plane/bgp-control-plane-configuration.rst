@@ -1,3 +1,6 @@
+..
+    This file was not reviewed by a human before submission.
+
 .. only:: not (epub or latex or html)
 
     WARNING: You are looking at unreleased Cilium documentation.
@@ -598,6 +601,7 @@ The following advertisement types are supported by Cilium:
 - :ref:`Pod CIDR ranges <bgp-adverts-podcidr>`
 - :ref:`Service Virtual IPs <bgp-adverts-service>`
 - :ref:`Interface IPs <bgp-adverts-interface>`
+- :ref:`Egress Gateway IPs <bgp-adverts-egress-gateway>`
 
 .. _bgp-adverts-podcidr:
 
@@ -1074,6 +1078,76 @@ The following example can be used to advertise IP addresses assigned on a local 
 .. note::
     Cilium does not manage IP addresses on arbitrary (non-Cilium-owned) local interfaces,
     the node administrator must configure them themselves.
+
+.. _bgp-adverts-egress-gateway:
+
+Egress Gateway IPs
+^^^^^^^^^^^^^^^^^^
+
+The BGP control plane can advertise the egress IPs of
+:ref:`egress gateway <egress-gateway>` policies. An egress IP is only advertised
+by the node that currently acts as gateway for the policy, so that the return
+traffic reaches this node.
+
+The egress IPs are advertised as exact routes (``/32`` or ``/128`` prefixes).
+Gateways without the ``egressIP`` field are not advertised.
+
+To advertise the egress IPs, set the ``advertisementType`` field to
+``EgressGateway``. The ``selector`` field is a label selector that selects the
+``CiliumEgressGatewayPolicy`` resources matching the specified ``.matchLabels``
+or ``.matchExpressions``.
+
+.. code-block:: yaml
+
+    apiVersion: cilium.io/v2
+    kind: CiliumEgressGatewayPolicy
+    metadata:
+      name: egress-sample
+      labels:
+        egress: blue
+    spec:
+      selectors:
+      - podSelector:
+          matchLabels:
+            org: empire
+      destinationCIDRs:
+      - "0.0.0.0/0"
+      egressGateway:
+        nodeSelector:
+          matchLabels:
+            egress-gateway: "true"
+        egressIP: 192.0.2.10
+
+.. code-block:: yaml
+
+    apiVersion: cilium.io/v2
+    kind: CiliumBGPAdvertisement
+    metadata:
+      name: egress-gateway-advert
+      labels:
+        advertise: bgp
+    spec:
+      advertisements:
+        - advertisementType: "EgressGateway"
+          selector:
+            matchLabels:
+              egress: "blue"
+
+There is a special-purpose selector field that matches the policies based on
+their name instead of labels:
+
+================================== ===============
+Selector                           Field
+---------------------------------- ---------------
+io.cilium.egressgatewaypolicy.name ``.meta.name``
+================================== ===============
+
+All the nodes that can act as gateway need a BGP peering that selects the
+advertisement. A node withdraws the egress IP as soon as it is not the gateway
+of the policy anymore.
+
+If two or more advertisements match the same policy, the union of their
+communities and the largest of their local preferences are used.
 
 .. _bgp-override:
 
