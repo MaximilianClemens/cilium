@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package test
 
 import (
@@ -32,6 +34,7 @@ import (
 	cmtypes "github.com/cilium/cilium/pkg/clustermesh/types"
 	"github.com/cilium/cilium/pkg/datapath/linux/safenetlink"
 	"github.com/cilium/cilium/pkg/datapath/tables"
+	egwTables "github.com/cilium/cilium/pkg/egressgateway/tables"
 	envoyCfg "github.com/cilium/cilium/pkg/envoy/config"
 	"github.com/cilium/cilium/pkg/hive"
 	k8sTables "github.com/cilium/cilium/pkg/k8s/tables"
@@ -131,10 +134,12 @@ func TestPrivilegedScript(t *testing.T) {
 				tables.NewDeviceTable,
 				tables.NewNeighborTable,
 				tables.NewNodeAddressTable,
+				egwTables.NewGatewayTable,
 				statedb.RWTable[*tables.Route].ToTable,      // Table[*Route]
 				statedb.RWTable[*tables.Neighbor].ToTable,   // Table[*Neighbor]
 				statedb.RWTable[*tables.Device].ToTable,     // Table[*Device]
 				statedb.RWTable[tables.NodeAddress].ToTable, // Table[NodeAddress]
+				statedb.RWTable[*egwTables.Gateway].ToTable, // Table[*Gateway]
 			),
 
 			// Dependencies
