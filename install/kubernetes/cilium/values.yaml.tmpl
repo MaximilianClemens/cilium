@@ -1,3 +1,5 @@
+# This file was not reviewed by a human before submission.
+
 
 # @schema
 # type: [null, string]
@@ -2829,6 +2831,21 @@ egressGateway:
   reconciliationTriggerInterval: 1s
   # -- Maximum number of entries in egress gateway policy map
   # maxPolicyEntries: 16384
+  # -- Configure highly available egress gateways
+  ha:
+    # -- Enables highly available egress gateways. The agents elect the active
+    # node among the gateway nodes of a policy, assign the egress IP to it and
+    # announce it in the network. Requires egressGateway.enabled.
+    enabled: false
+    # -- Duration of the lease held by the active gateway node. Another
+    # gateway node takes over if the lease is not renewed in time. Must be a
+    # whole number of seconds.
+    leaseDuration: 15s
+    # -- Time after which the active gateway node gives up if it is not able
+    # to renew its lease
+    leaseRenewDeadline: 10s
+    # -- Interval at which the gateway nodes try to acquire or renew the lease
+    leaseRetryPeriod: 2s
 vtep:
   # -- Enables VXLAN Tunnel Endpoint (VTEP) Integration (beta) to allow
   # Cilium-managed pods to talk to third party VTEP devices over Cilium tunnel.

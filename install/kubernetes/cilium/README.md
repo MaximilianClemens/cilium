@@ -329,6 +329,11 @@ contributors across the globe, there is almost always someone available to help.
 | dnsProxy.proxyResponseMaxDelay | string | `"100ms"` | The maximum time the DNS proxy holds an allowed DNS response before sending it along. Responses are sent as soon as the datapath is updated with the new IP information. |
 | dnsProxy.socketLingerTimeout | int | `10` | Timeout (in seconds) when closing the connection between the DNS proxy and the upstream server. If set to 0, the connection is closed immediately (with TCP RST). If set to -1, the connection is closed asynchronously in the background. |
 | egressGateway.enabled | bool | `false` | Enables egress gateway to redirect and SNAT the traffic that leaves the cluster. |
+| egressGateway.ha | object | `{"enabled":false,"leaseDuration":"15s","leaseRenewDeadline":"10s","leaseRetryPeriod":"2s"}` | Configure highly available egress gateways |
+| egressGateway.ha.enabled | bool | `false` | Enables highly available egress gateways. The agents elect the active node among the gateway nodes of a policy, assign the egress IP to it and announce it in the network. Requires egressGateway.enabled. |
+| egressGateway.ha.leaseDuration | string | `"15s"` | Duration of the lease held by the active gateway node. Another gateway node takes over if the lease is not renewed in time. Must be a whole number of seconds. |
+| egressGateway.ha.leaseRenewDeadline | string | `"10s"` | Time after which the active gateway node gives up if it is not able to renew its lease |
+| egressGateway.ha.leaseRetryPeriod | string | `"2s"` | Interval at which the gateway nodes try to acquire or renew the lease |
 | egressGateway.reconciliationTriggerInterval | string | `"1s"` | Time between triggers of egress gateway state reconciliations |
 | enableCriticalPriorityClass | bool | `true` | Explicitly enable or disable priority class. .Capabilities.KubeVersion is unsettable in `helm template` calls, it depends on k8s libraries version that Helm was compiled against. This option allows to explicitly disable setting the priority class, which is useful for rendering charts for gke clusters in advance. |
 | enableIPv4BIGTCP | bool | `false` | Enables IPv4 BIG TCP support which increases maximum IPv4 GSO/GRO limits for nodes and pods |

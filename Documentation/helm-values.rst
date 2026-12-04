@@ -1116,6 +1116,26 @@
      - Enables egress gateway to redirect and SNAT the traffic that leaves the cluster.
      - bool
      - ``false``
+   * - :spelling:ignore:`egressGateway.ha`
+     - Configure highly available egress gateways
+     - object
+     - ``{"enabled":false,"leaseDuration":"15s","leaseRenewDeadline":"10s","leaseRetryPeriod":"2s"}``
+   * - :spelling:ignore:`egressGateway.ha.enabled`
+     - Enables highly available egress gateways. The agents elect the active node among the gateway nodes of a policy, assign the egress IP to it and announce it in the network. Requires egressGateway.enabled.
+     - bool
+     - ``false``
+   * - :spelling:ignore:`egressGateway.ha.leaseDuration`
+     - Duration of the lease held by the active gateway node. Another gateway node takes over if the lease is not renewed in time. Must be a whole number of seconds.
+     - string
+     - ``"15s"``
+   * - :spelling:ignore:`egressGateway.ha.leaseRenewDeadline`
+     - Time after which the active gateway node gives up if it is not able to renew its lease
+     - string
+     - ``"10s"``
+   * - :spelling:ignore:`egressGateway.ha.leaseRetryPeriod`
+     - Interval at which the gateway nodes try to acquire or renew the lease
+     - string
+     - ``"2s"``
    * - :spelling:ignore:`egressGateway.reconciliationTriggerInterval`
      - Time between triggers of egress gateway state reconciliations
      - string

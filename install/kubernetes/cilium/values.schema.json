@@ -1547,6 +1547,23 @@
         "enabled": {
           "type": "boolean"
         },
+        "ha": {
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "leaseDuration": {
+              "type": "string"
+            },
+            "leaseRenewDeadline": {
+              "type": "string"
+            },
+            "leaseRetryPeriod": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
         "reconciliationTriggerInterval": {
           "type": "string"
         }
