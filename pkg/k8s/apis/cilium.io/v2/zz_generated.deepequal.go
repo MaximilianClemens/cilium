@@ -1904,6 +1904,9 @@ func (in *EgressGatewayHighAvailability) DeepEqual(other *EgressGatewayHighAvail
 	if in.Mode != other.Mode {
 		return false
 	}
+	if in.Interface != other.Interface {
+		return false
+	}
 
 	return true
 }
