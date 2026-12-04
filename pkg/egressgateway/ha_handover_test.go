@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -22,12 +23,14 @@ import (
 	"github.com/cilium/statedb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sTesting "k8s.io/client-go/testing"
 
+	fakeSysctl "github.com/cilium/cilium/pkg/datapath/linux/sysctl/fake"
 	"github.com/cilium/cilium/pkg/datapath/tables"
 	egwTables "github.com/cilium/cilium/pkg/egressgateway/tables"
 	iputil "github.com/cilium/cilium/pkg/ip"
@@ -51,6 +54,15 @@ const (
 	haTestEgressIP   = "198.51.100.10"
 	haTestNamespace  = "kube-system"
 
+	// haTestL2PolicyName is the name of a second policy, whose gateway uses
+	// L2 mode: its egress IP can only be assigned on the nodes which are
+	// connected to its network.
+	haTestL2PolicyName = "policy2"
+	haTestL2EgressIP   = "192.0.2.50"
+	haTestL2Network    = "192.0.2.0/24"
+	haTestL2Device     = "eth1"
+	haTestL2Ifindex    = 2
+
 	// haTestTimeout is how long the tests wait for the cluster to reach a
 	// state.
 	haTestTimeout = 30 * time.Second
@@ -66,6 +78,17 @@ var haTestConfig = HAConfig{
 }
 
 var haTestLeaseResource = coordinationv1.Resource("leases")
+
+var (
+	haTestEgressAddr   = netip.MustParseAddr(haTestEgressIP)
+	haTestL2EgressAddr = netip.MustParseAddr(haTestL2EgressIP)
+)
+
+// haTestAssignment is an egress IP assigned to a node.
+type haTestAssignment struct {
+	node string
+	addr netip.Addr
+}
 
 // haTestCluster is a set of agents which share a lease API.
 type haTestCluster struct {
@@ -86,17 +109,18 @@ type haTestCluster struct {
 	// or renewed a lease.
 	renewed map[string]time.Time
 
-	// addresses are the points in time until which the egress IP stays
+	// addresses are the points in time until which the egress IPs stay
 	// assigned to the nodes, the way the kernel handles the lifetime of an
 	// address.
-	addresses map[string]time.Time
+	addresses map[haTestAssignment]time.Time
 
-	// freed is the point in time at which the egress IP has last been
-	// removed from a node, or has expired on it.
+	// freed is the point in time at which the egress IP of the first policy
+	// has last been removed from a node, or has expired on it.
 	freed time.Time
 
-	// handovers are the amounts of time for which the egress IP has not been
-	// assigned to any node before it has been assigned to another one.
+	// handovers are the amounts of time for which the egress IP of the first
+	// policy has not been assigned to any node before it has been assigned
+	// to another one.
 	handovers []time.Duration
 
 	// violations are the reasons why the egress IP has not been handled
@@ -112,6 +136,10 @@ type haTestAgent struct {
 
 	manager   *Manager
 	lifecycle *cell.DefaultLifecycle
+
+	db      *statedb.DB
+	devices statedb.RWTable[*tables.Device]
+	routes  statedb.RWTable[*tables.Route]
 
 	policies  fakeResource[*Policy]
 	nodes     fakeResource[*v2.CiliumNode]
@@ -140,7 +168,7 @@ func newHATestCluster(t *testing.T) *haTestCluster {
 		logger:    hivetest.Logger(t, hivetest.LogLevel(slog.LevelInfo)),
 		leases:    make(map[string]*coordinationv1.Lease),
 		renewed:   make(map[string]time.Time),
-		addresses: make(map[string]time.Time),
+		addresses: make(map[haTestAssignment]time.Time),
 	}
 }
 
@@ -174,8 +202,12 @@ func (c *haTestCluster) addAgent(name, nodeIP string) *haTestAgent {
 	db := statedb.New()
 	deviceTable, err := tables.NewDeviceTable(db)
 	require.NoError(t, err)
+	routeTable, err := tables.NewRouteTable(db)
+	require.NoError(t, err)
 	gatewayTable, err := egwTables.NewGatewayTable(db)
 	require.NoError(t, err)
+
+	a.db, a.devices, a.routes = db, deviceTable, routeTable
 
 	a.manager, err = newEgressGatewayManager(Params{
 		Logger:            c.logger.With(logfields.NodeName, name),
@@ -188,7 +220,9 @@ func (c *haTestCluster) addAgent(name, nodeIP string) *haTestAgent {
 		Endpoints:         a.endpoints,
 		DB:                db,
 		DeviceTable:       deviceTable,
+		RouteTable:        routeTable,
 		GatewayTable:      gatewayTable,
+		Sysctl:            &fakeSysctl.Sysctl{},
 		HAConfig:          haTestConfig,
 		Clientset:         clientset,
 		Leases:            a.leases,
@@ -377,6 +411,43 @@ func (c *haTestCluster) leaseHolder() string {
 	return ""
 }
 
+// connect connects the node to the network of the egress IP of the second
+// policy.
+func (a *haTestAgent) connect() {
+	txn := a.db.WriteTxn(a.devices, a.routes)
+	defer txn.Commit()
+
+	_, _, err := a.devices.Insert(txn, &tables.Device{
+		Index:      haTestL2Ifindex,
+		Name:       haTestL2Device,
+		Flags:      net.FlagUp,
+		OperStatus: netlink.LinkOperState(netlink.OperUp).String(),
+	})
+	require.NoError(a.cluster.t, err)
+	_, _, err = a.routes.Insert(txn, a.l2Route())
+	require.NoError(a.cluster.t, err)
+}
+
+// disconnect makes the node lose its route to the network of the egress IP
+// of the second policy.
+func (a *haTestAgent) disconnect() {
+	txn := a.db.WriteTxn(a.routes)
+	defer txn.Commit()
+
+	_, _, err := a.routes.Delete(txn, a.l2Route())
+	require.NoError(a.cluster.t, err)
+}
+
+func (a *haTestAgent) l2Route() *tables.Route {
+	return &tables.Route{
+		Table:     tables.RT_TABLE_MAIN,
+		LinkIndex: haTestL2Ifindex,
+		Type:      tables.RTN_UNICAST,
+		Scope:     tables.RT_SCOPE_LINK,
+		Dst:       netip.MustParsePrefix(haTestL2Network),
+	}
+}
+
 // EnsureDummyDevice implements haAddressOps.
 func (a *haTestAgent) EnsureDummyDevice(name string) (int, error) {
 	return fakeDummyIfindex, nil
@@ -402,10 +473,10 @@ func (a *haTestAgent) ReplaceAddress(ifIndex int, addr netip.Addr, lifetime time
 	c.expireAddressesLocked(now)
 
 	for other, until := range c.addresses {
-		if other != a.name {
+		if other.addr == addr && other.node != a.name {
 			c.violations = append(c.violations, fmt.Sprintf(
-				"%s assigns the egress IP while it stays assigned to %s for another %s",
-				a.name, other, until.Sub(now)))
+				"%s assigns the egress IP %s while it stays assigned to %s for another %s",
+				a.name, addr, other.node, until.Sub(now)))
 		}
 	}
 
@@ -421,10 +492,11 @@ func (a *haTestAgent) ReplaceAddress(ifIndex int, addr netip.Addr, lifetime time
 			a.name, lifetime, until.Sub(limit)))
 	}
 
-	if _, assigned := c.addresses[a.name]; !assigned && !c.freed.IsZero() {
+	assignment := haTestAssignment{node: a.name, addr: addr}
+	if _, assigned := c.addresses[assignment]; !assigned && addr == haTestEgressAddr && !c.freed.IsZero() {
 		c.handovers = append(c.handovers, now.Sub(c.freed))
 	}
-	c.addresses[a.name] = now.Add(lifetime)
+	c.addresses[assignment] = now.Add(lifetime)
 
 	return nil
 }
@@ -442,40 +514,62 @@ func (a *haTestAgent) DeleteAddress(ifIndex int, addr netip.Addr) error {
 
 	now := time.Now()
 	c.expireAddressesLocked(now)
-	if _, assigned := c.addresses[a.name]; assigned {
-		delete(c.addresses, a.name)
-		c.freed = now
+
+	assignment := haTestAssignment{node: a.name, addr: addr}
+	if _, assigned := c.addresses[assignment]; assigned {
+		delete(c.addresses, assignment)
+		if addr == haTestEgressAddr {
+			c.freed = now
+		}
 	}
 
 	return nil
 }
 
-// expireAddressesLocked removes the egress IP from the nodes on which its
+// expireAddressesLocked removes the egress IPs from the nodes on which their
 // lifetime has elapsed.
 func (c *haTestCluster) expireAddressesLocked(now time.Time) {
-	for name, until := range c.addresses {
+	for assignment, until := range c.addresses {
 		if !until.After(now) {
-			delete(c.addresses, name)
-			if until.After(c.freed) {
+			delete(c.addresses, assignment)
+			if assignment.addr == haTestEgressAddr && until.After(c.freed) {
 				c.freed = until
 			}
 		}
 	}
 }
 
-// assigned returns the nodes the egress IP is assigned to.
+// assigned returns the nodes the egress IP of the first policy is assigned
+// to.
 func (c *haTestCluster) assigned() []string {
+	return c.assignedTo(haTestEgressAddr)
+}
+
+// assignedTo returns the nodes the given egress IP is assigned to.
+func (c *haTestCluster) assignedTo(addr netip.Addr) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	c.expireAddressesLocked(time.Now())
 
-	names := make([]string, 0, len(c.addresses))
-	for name := range c.addresses {
-		names = append(names, name)
+	var names []string
+	for assignment := range c.addresses {
+		if assignment.addr == addr {
+			names = append(names, assignment.node)
+		}
 	}
 	slices.Sort(names)
 	return names
+}
+
+// waitL2Assigned waits for the egress IP of the second policy to be assigned
+// to the given node only.
+func (c *haTestCluster) waitL2Assigned(name string) {
+	c.t.Helper()
+
+	require.EventuallyWithT(c.t, func(t *assert.CollectT) {
+		assert.Equal(t, []string{name}, c.assignedTo(haTestL2EgressAddr))
+	}, haTestTimeout, 10*time.Millisecond)
 }
 
 // lastHandover returns for how long the egress IP has not been assigned to
@@ -585,6 +679,30 @@ func (c *haTestCluster) upsertNode(name, nodeIP string, labels map[string]string
 func (c *haTestCluster) upsertPolicy(nodeLabels map[string]string) {
 	c.t.Helper()
 
+	c.upsertGatewayPolicy(haTestPolicyName, "0.0.0.0/0", &v2.EgressGateway{
+		NodeSelector:     &slimv1.LabelSelector{MatchLabels: nodeLabels},
+		EgressIP:         haTestEgressIP,
+		HighAvailability: &v2.EgressGatewayHighAvailability{Mode: v2.EgressGatewayHAModeBGP},
+	})
+}
+
+// upsertL2Policy tells the running agents about the second policy, whose
+// highly available gateway selects the nodes with the given labels as well.
+// Its egress IP can only be assigned on the nodes which are connected to its
+// network.
+func (c *haTestCluster) upsertL2Policy(nodeLabels map[string]string) {
+	c.t.Helper()
+
+	c.upsertGatewayPolicy(haTestL2PolicyName, "100.64.0.0/10", &v2.EgressGateway{
+		NodeSelector:     &slimv1.LabelSelector{MatchLabels: nodeLabels},
+		EgressIP:         haTestL2EgressIP,
+		HighAvailability: &v2.EgressGatewayHighAvailability{Mode: v2.EgressGatewayHAModeL2},
+	})
+}
+
+func (c *haTestCluster) upsertGatewayPolicy(name, destinationCIDR string, gateway *v2.EgressGateway) {
+	c.t.Helper()
+
 	for _, a := range c.agents {
 		if a.isStopped() {
 			continue
@@ -592,19 +710,15 @@ func (c *haTestCluster) upsertPolicy(nodeLabels map[string]string) {
 		a.policies.process(c.t, resource.Event[*Policy]{
 			Kind: resource.Upsert,
 			Object: &v2.CiliumEgressGatewayPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: haTestPolicyName},
+				ObjectMeta: metav1.ObjectMeta{Name: name},
 				Spec: v2.CiliumEgressGatewayPolicySpec{
 					Selectors: []v2.EgressRule{{
 						PodSelector: &slimv1.LabelSelector{
 							MatchLabels: map[string]string{"app": "test"},
 						},
 					}},
-					DestinationCIDRs: []iputil.Prefix{iputil.PrefixFrom(netip.MustParsePrefix("0.0.0.0/0"))},
-					EgressGateway: &v2.EgressGateway{
-						NodeSelector:     &slimv1.LabelSelector{MatchLabels: nodeLabels},
-						EgressIP:         haTestEgressIP,
-						HighAvailability: &v2.EgressGatewayHighAvailability{Mode: v2.EgressGatewayHAModeBGP},
-					},
+					DestinationCIDRs: []iputil.Prefix{iputil.PrefixFrom(netip.MustParsePrefix(destinationCIDR))},
+					EgressGateway:    gateway.DeepCopy(),
 				},
 			},
 		})
@@ -816,5 +930,116 @@ func TestHAHandover_deletedLease(t *testing.T) {
 	}
 
 	c.waitAssigned("")
+	c.requireSafe()
+}
+
+// newHATestNetworkedPair returns a cluster with two gateway nodes and two
+// policies whose gateways select both of them. The egress IP of the second
+// policy can only be assigned on the nodes which are connected to its network.
+func newHATestNetworkedPair(t *testing.T, connected ...string) *haTestCluster {
+	c := newHATestCluster(t)
+	c.addAgent("node1", "172.18.0.3")
+	c.addAgent("node2", "172.18.0.4")
+	for _, name := range connected {
+		c.agent(name).connect()
+	}
+
+	c.upsertPolicy(haTestGatewayLabels)
+	c.upsertL2Policy(haTestGatewayLabels)
+	c.upsertNode("node1", "172.18.0.3", haTestGatewayLabels)
+	c.upsertNode("node2", "172.18.0.4", haTestGatewayLabels)
+	c.upsertNode("node3", "172.18.0.5", nil)
+
+	return c
+}
+
+// The active node loses its route to the network of one of the egress IPs it
+// serves: it must leave all of them to the standby node, which is still able
+// to serve both, and it must not take them back.
+func TestHAHandover_lostEgressIP(t *testing.T) {
+	t.Parallel()
+
+	c := newHATestNetworkedPair(t, "node1", "node2")
+	active := c.waitAssigned("")
+	standby := c.other(active)
+	c.waitL2Assigned(active.name)
+	defer c.checkGateways()()
+
+	active.disconnect()
+
+	c.waitAssigned(standby.name)
+	c.waitL2Assigned(standby.name)
+	c.requireSafe()
+
+	// The node which is not able to serve all the egress IPs anymore stays a
+	// standby node: it takes over once no other node does. It leaves the
+	// other nodes the time to do so first.
+	stopped := time.Now()
+	standby.stop()
+
+	c.waitAssigned(active.name)
+	c.requireSafe()
+	assert.GreaterOrEqual(t, time.Since(stopped), haDeferReleasedRetries*haTestConfig.EgressGatewayHARetryPeriod)
+	assert.Empty(t, c.assignedTo(haTestL2EgressAddr))
+}
+
+// None of the nodes is connected to the network of one of the egress IPs: the
+// other egress IP must be served nonetheless, with the nodes taking over from
+// each other later than they would if they were able to serve both.
+func TestHAHandover_unassignableEgressIP(t *testing.T) {
+	t.Parallel()
+
+	started := time.Now()
+	c := newHATestNetworkedPair(t)
+	active := c.waitAssigned("")
+	standby := c.other(active)
+	c.requireSafe()
+	defer c.checkGateways()()
+
+	// A node which is able to serve all the egress IPs would have created the
+	// lease first.
+	assert.GreaterOrEqual(t, time.Since(started), haDeferReleasedRetries*haTestConfig.EgressGatewayHARetryPeriod)
+	assert.Empty(t, c.assignedTo(haTestL2EgressAddr))
+
+	active.stuck.Store(true)
+	partitioned := time.Now()
+	active.partitioned.Store(true)
+
+	c.waitAssigned(standby.name)
+	c.requireSafe()
+
+	// A node which is able to serve all the egress IPs would have acquired
+	// the lease once it has expired. The lease has last been renewed up to a
+	// retry period before the active node could not reach the API server
+	// anymore.
+	assert.GreaterOrEqual(t, time.Since(partitioned),
+		haTestConfig.EgressGatewayHALeaseDuration+(haDeferExpiredRetries-1)*haTestConfig.EgressGatewayHARetryPeriod)
+	assert.Empty(t, c.assignedTo(haTestL2EgressAddr))
+}
+
+// One of the nodes is connected to the network of both egress IPs, the other
+// one is not: the gateways go to the node which is able to serve both egress
+// IPs, even though the other node is the first one to get the chance.
+func TestHAHandover_degradedNodeDefers(t *testing.T) {
+	t.Parallel()
+
+	c := newHATestCluster(t)
+	degraded := c.addAgent("node1", "172.18.0.3")
+	able := c.addAgent("node2", "172.18.0.4")
+	able.connect()
+
+	c.upsertPolicy(haTestGatewayLabels)
+	c.upsertL2Policy(haTestGatewayLabels)
+
+	// The node which is not able to serve both egress IPs is the only gateway
+	// node at first. It does not create the lease right away.
+	c.upsertNode(degraded.name, "172.18.0.3", haTestGatewayLabels)
+	require.Never(t, func() bool {
+		return c.leaseHolder() != ""
+	}, 2*haTestConfig.EgressGatewayHARetryPeriod, 10*time.Millisecond)
+
+	c.upsertNode(able.name, "172.18.0.4", haTestGatewayLabels)
+	c.waitAssigned(able.name)
+	c.waitL2Assigned(able.name)
 	c.requireSafe()
 }

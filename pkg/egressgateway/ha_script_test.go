@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/netip"
 	"os"
 	"slices"
@@ -22,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sTesting "k8s.io/client-go/testing"
 
+	"github.com/cilium/cilium/pkg/datapath/gneigh"
 	"github.com/cilium/cilium/pkg/datapath/tables"
 	k8sFake "github.com/cilium/cilium/pkg/k8s/client/testutils"
 	"github.com/cilium/cilium/pkg/lock"
@@ -39,6 +41,8 @@ var haTestCell = cell.Group(
 	cell.Provide(
 		newFakeAddressOps,
 		func(ops *fakeAddressOps) haAddressOps { return ops },
+		newFakeAnnouncer,
+		func(announcer *fakeAnnouncer) gneigh.Sender { return announcer },
 		newLeaseFailures,
 		haScriptCommands,
 	),
@@ -167,18 +171,88 @@ func (f *fakeAddressOps) deviceName(ifIndex int) (string, bool) {
 	return "", false
 }
 
+// fakeAnnouncer is an implementation of gneigh.Sender which counts the
+// announcements instead of sending them.
+type fakeAnnouncer struct {
+	mu lock.Mutex
+
+	// announcements is the number of announcements by kind, interface name
+	// and address.
+	announcements map[string]int
+}
+
+func newFakeAnnouncer() *fakeAnnouncer {
+	return &fakeAnnouncer{
+		announcements: make(map[string]int),
+	}
+}
+
+func (f *fakeAnnouncer) record(kind string, iface gneigh.Interface, ip netip.Addr) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.announcements[fmt.Sprintf("type=%s address=%s device=%s", kind, ip, iface.Name())]++
+}
+
+func (f *fakeAnnouncer) SendArp(iface gneigh.Interface, ip netip.Addr, srcHW net.HardwareAddr) error {
+	if !ip.Is4() {
+		return fmt.Errorf("can't send gratuitous ARP for %s", ip)
+	}
+	f.record("arp", iface, ip)
+	return nil
+}
+
+func (f *fakeAnnouncer) SendNd(iface gneigh.Interface, ip netip.Addr, srcHW net.HardwareAddr) error {
+	if !ip.Is6() {
+		return fmt.Errorf("can't send neighbor advertisement for %s", ip)
+	}
+	f.record("nd", iface, ip)
+	return nil
+}
+
+func (f *fakeAnnouncer) NewArpSender(iface gneigh.Interface) (gneigh.ArpSender, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (f *fakeAnnouncer) NewNdSender(iface gneigh.Interface) (gneigh.NdSender, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (f *fakeAnnouncer) InterfaceByIndex(idx int) (gneigh.Interface, error) {
+	return gneigh.InterfaceFromNetInterface(&net.Interface{
+		Index:        idx,
+		Name:         "ifindex" + strconv.Itoa(idx),
+		HardwareAddr: net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, byte(idx)},
+	}), nil
+}
+
+// lines returns the announcements and how often they have been sent.
+func (f *fakeAnnouncer) lines() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	lines := make([]string, 0, len(f.announcements))
+	for announcement, count := range f.announcements {
+		lines = append(lines, fmt.Sprintf("%s count=%d", announcement, count))
+	}
+	slices.Sort(lines)
+	return lines
+}
+
 type haScriptParams struct {
 	cell.In
 
 	DB            *statedb.DB
 	DeviceTable   statedb.Table[*tables.Device]
 	AddressOps    *fakeAddressOps
+	Announcer     *fakeAnnouncer
 	LeaseFailures *leaseFailures
 }
 
 func haScriptCommands(p haScriptParams) hive.ScriptCmdsOut {
 	return hive.NewScriptCmds(map[string]script.Cmd{
 		"egress/ha-addresses":       haAddressesDump(p),
+		"egress/ha-announcements":   haAnnouncementsDump(p),
 		"egress/ha-device-failures": haDeviceFailures(p),
 		"egress/ha-lease-failures":  haLeaseFailures(p),
 	})
@@ -234,6 +308,26 @@ func haAddressesDump(p haScriptParams) script.Cmd {
 				slices.Sort(lines)
 
 				return "", "", writeLines(s, args, lines)
+			}, nil
+		},
+	)
+}
+
+func haAnnouncementsDump(p haScriptParams) script.Cmd {
+	return script.Command(
+		script.CmdUsage{
+			Summary: "Dump the announcements sent by the highly available egress gateways",
+			Args:    "(output file)",
+			Detail: []string{
+				"This dumps the gratuitous ARP and neighbor advertisement packets",
+				"sent for the egress IPs either to stdout or to a file, together",
+				"with how often each of them has been sent.",
+				"For example: type=arp address=192.0.2.1 device=ifindex2 count=3",
+			},
+		},
+		func(s *script.State, args ...string) (script.WaitFunc, error) {
+			return func(s *script.State) (stdout string, stderr string, err error) {
+				return "", "", writeLines(s, args, p.Announcer.lines())
 			}, nil
 		},
 	)

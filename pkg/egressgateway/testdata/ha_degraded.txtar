@@ -1,0 +1,371 @@
+#! --enable-egress-gateway-ha --egress-gateway-ha-lease-duration=6s --egress-gateway-ha-renew-deadline=1500ms --egress-gateway-ha-retry-period=500ms --egress-gateway-reconciliation-trigger-interval=100ms
+
+# This file was not reviewed by a human before submission.
+
+hive start
+
+db/initialized
+
+db/insert devices device-eth0.yaml device-eth1.yaml device-eth2.yaml
+db/insert routes route-default.yaml route-eth1.yaml route-eth2.yaml
+
+# Add the nodes, an endpoint and two policies with highly available gateways in
+# L2 mode. The gateways share their node selector, and thus their active node.
+# Their egress IPs belong to different networks.
+k8s/add ciliumnode1.yaml ciliumnode2.yaml
+k8s/add ciliumendpoint1.yaml
+k8s/add policy1.yaml policy2.yaml
+
+# The local node becomes the active gateway of both policies.
+db/cmp --timeout=10s egress-gateways gateways.expected.active
+egress/ha-addresses addresses.actual
+* cmp addresses.actual addresses.expected.both
+egress/policy-maps-dump policymap.actual
+* cmp policymap.actual policymap.expected.active
+k8s/get leases kube-system/cilium-egw-ha-egress-gateway-in-true-c6eb3b2316 -o lease.actual
+* grep 'holderIdentity: localnode1' lease.actual
+* grep 'leaseTransitions: 0' lease.actual
+
+# The egress IPs are announced, and the announcements are repeated twice.
+egress/ha-announcements announcements.actual
+* cmp announcements.actual announcements.expected.0
+
+# The local node loses its route to the network of the second egress IP.
+db/delete routes route-eth2.yaml
+
+# Another node may still be able to serve both egress IPs: the local node gives
+# up both gateways and releases the lease.
+db/cmp --timeout=10s egress-gateways gateways.expected.yielded
+egress/ha-addresses addresses.actual
+empty addresses.actual
+
+# No other node takes over: the local node acquires the lease again, and serves
+# the egress IP it is still able to assign.
+db/cmp --timeout=10s egress-gateways gateways.expected.degraded
+egress/ha-addresses addresses.actual
+* cmp addresses.actual addresses.expected.eth1
+k8s/get leases kube-system/cilium-egw-ha-egress-gateway-in-true-c6eb3b2316 -o lease.actual
+* grep 'holderIdentity: localnode1' lease.actual
+* grep 'leaseTransitions: 1' lease.actual
+
+# Traffic matching the second policy is dropped.
+egress/policy-maps-dump policymap.actual
+* cmp policymap.actual policymap.expected.degraded
+
+# The first egress IP has been assigned and announced again.
+egress/ha-announcements announcements.actual
+* cmp announcements.actual announcements.expected.1
+
+# Another node acquires the lease.
+k8s/update lease-node2.yaml
+
+# The local node steps down. It stays a standby node, as it may be the only
+# node left at some point.
+db/cmp --timeout=10s egress-gateways gateways.expected.standby
+egress/ha-addresses addresses.actual
+* empty addresses.actual
+
+# The other node releases the lease.
+k8s/update lease-released.yaml
+
+# The local node takes over again.
+db/cmp --timeout=10s egress-gateways gateways.expected.degraded
+egress/ha-addresses addresses.actual
+* cmp addresses.actual addresses.expected.eth1
+
+# The route comes back.
+db/insert routes route-eth2.yaml
+
+# The second egress IP is assigned as well, the first one stays as it is.
+db/cmp --timeout=10s egress-gateways gateways.expected.active
+egress/ha-addresses addresses.actual
+* cmp addresses.actual addresses.expected.both
+egress/ha-announcements announcements.actual
+* cmp announcements.actual announcements.expected.2
+
+# The device of the second egress IP goes down.
+db/insert devices device-eth2-down.yaml
+
+# A node with a device which is down does not take part in the election at
+# all: the local node gives up both gateways, and it does not take them back.
+db/cmp --timeout=10s egress-gateways gateways.expected.down
+egress/ha-addresses addresses.actual
+* empty addresses.actual
+k8s/get leases kube-system/cilium-egw-ha-egress-gateway-in-true-c6eb3b2316 -o lease.actual
+* grep 'holderIdentity: ""' lease.actual
+
+# The device comes back.
+db/insert devices device-eth2.yaml
+
+# The local node becomes the active gateway of both policies again.
+db/cmp --timeout=10s egress-gateways gateways.expected.active
+egress/ha-addresses addresses.actual
+* cmp addresses.actual addresses.expected.both
+egress/ha-announcements announcements.actual
+* cmp announcements.actual announcements.expected.3
+k8s/get leases kube-system/cilium-egw-ha-egress-gateway-in-true-c6eb3b2316 -o lease.actual
+* grep 'leaseTransitions: 4' lease.actual
+
+# Add a policy whose egress IP does not belong to any of the networks the local
+# node is connected to.
+k8s/add policy3.yaml
+
+# The local node never was able to assign that egress IP, and the other nodes
+# most likely are not either: it does not give up the other gateways.
+db/cmp --timeout=10s egress-gateways gateways.expected.policy3
+k8s/get leases kube-system/cilium-egw-ha-egress-gateway-in-true-c6eb3b2316 -o lease.actual
+* grep 'leaseTransitions: 4' lease.actual
+egress/ha-announcements announcements.actual
+* cmp announcements.actual announcements.expected.3
+
+-- gateways.expected.active --
+Policy    Index   EgressIP        Mode   ActiveNode   GatewayIP    Role     Interface   Status
+policy1   0       192.0.2.100     L2     localnode1   172.18.0.3   active   eth1
+policy2   0       203.0.113.100   L2     localnode1   172.18.0.3   active   eth2
+-- gateways.expected.yielded --
+Policy    Index   EgressIP        Mode   ActiveNode   GatewayIP   Role      Interface   Status
+policy1   0       192.0.2.100     L2                              standby   eth1        no active gateway
+policy2   0       203.0.113.100   L2                              standby               no interface connected to the network of 203.0.113.100 found, set highAvailability.interface
+-- gateways.expected.degraded --
+Policy    Index   EgressIP        Mode   ActiveNode   GatewayIP    Role     Interface   Status
+policy1   0       192.0.2.100     L2     localnode1   172.18.0.3   active   eth1
+policy2   0       203.0.113.100   L2     localnode1   172.18.0.3   active               no interface connected to the network of 203.0.113.100 found, set highAvailability.interface
+-- gateways.expected.standby --
+Policy    Index   EgressIP        Mode   ActiveNode   GatewayIP    Role      Interface   Status
+policy1   0       192.0.2.100     L2     node2        172.18.0.4   standby   eth1
+policy2   0       203.0.113.100   L2     node2        172.18.0.4   standby               no interface connected to the network of 203.0.113.100 found, set highAvailability.interface
+-- gateways.expected.down --
+Policy    Index   EgressIP        Mode   ActiveNode   GatewayIP   Role   Interface   Status
+policy1   0       192.0.2.100     L2                              none               interface eth2 is down
+policy2   0       203.0.113.100   L2                              none               interface eth2 is down
+-- gateways.expected.policy3 --
+Policy    Index   EgressIP        Mode   ActiveNode   GatewayIP    Role     Interface   Status
+policy1   0       192.0.2.100     L2     localnode1   172.18.0.3   active   eth1
+policy2   0       203.0.113.100   L2     localnode1   172.18.0.3   active   eth2
+policy3   0       198.18.0.100    L2     localnode1   172.18.0.3   active               no interface connected to the network of 198.18.0.100 found, set highAvailability.interface
+-- addresses.expected.both --
+address=192.0.2.100 device=eth1
+address=203.0.113.100 device=eth2
+-- addresses.expected.eth1 --
+address=192.0.2.100 device=eth1
+-- announcements.expected.0 --
+type=arp address=192.0.2.100 device=ifindex2 count=3
+type=arp address=203.0.113.100 device=ifindex3 count=3
+-- announcements.expected.1 --
+type=arp address=192.0.2.100 device=ifindex2 count=6
+type=arp address=203.0.113.100 device=ifindex3 count=3
+-- announcements.expected.2 --
+type=arp address=192.0.2.100 device=ifindex2 count=9
+type=arp address=203.0.113.100 device=ifindex3 count=6
+-- announcements.expected.3 --
+type=arp address=192.0.2.100 device=ifindex2 count=12
+type=arp address=203.0.113.100 device=ifindex3 count=9
+-- policymap.expected.active --
+source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=192.0.2.100 egress_ifindex=0 gateway_ip=172.18.0.3
+source_ip=10.244.3.91 dest_cidr=100.64.0.0 egress_ip=203.0.113.100 egress_ifindex=0 gateway_ip=172.18.0.3
+-- policymap.expected.degraded --
+source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=192.0.2.100 egress_ifindex=0 gateway_ip=172.18.0.3
+source_ip=10.244.3.91 dest_cidr=100.64.0.0 egress_ip=0.0.0.0 egress_ifindex=0 gateway_ip=172.18.0.3
+-- ciliumnode1.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumNode
+metadata:
+  generation: 1
+  labels:
+    egress-gateway: "true"
+  name: localnode1
+  uid: 00000000-0000-0000-0000-000000000001
+spec:
+  addresses:
+  - ip: 172.18.0.3
+    type: InternalIP
+-- ciliumnode2.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumNode
+metadata:
+  generation: 1
+  labels:
+    egress-gateway: "true"
+  name: node2
+  uid: 00000000-0000-0000-0000-000000000002
+spec:
+  addresses:
+  - ip: 172.18.0.4
+    type: InternalIP
+-- policy1.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumEgressGatewayPolicy
+metadata:
+  creationTimestamp: "2026-01-01T00:00:00Z"
+  generation: 1
+  name: policy1
+  uid: 00000000-0000-0000-0000-000000000011
+spec:
+  destinationCIDRs:
+  - 0.0.0.0/0
+  egressGateway:
+    egressIP: 192.0.2.100
+    highAvailability:
+      mode: L2
+    nodeSelector:
+      matchLabels:
+        egress-gateway: "true"
+  selectors:
+  - podSelector:
+      matchLabels:
+        foo: bar
+-- policy2.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumEgressGatewayPolicy
+metadata:
+  creationTimestamp: "2026-01-01T00:00:00Z"
+  generation: 1
+  name: policy2
+  uid: 00000000-0000-0000-0000-000000000012
+spec:
+  destinationCIDRs:
+  - 100.64.0.0/10
+  egressGateway:
+    egressIP: 203.0.113.100
+    highAvailability:
+      mode: L2
+    nodeSelector:
+      matchLabels:
+        egress-gateway: "true"
+  selectors:
+  - podSelector:
+      matchLabels:
+        foo: bar
+-- policy3.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumEgressGatewayPolicy
+metadata:
+  creationTimestamp: "2026-02-01T00:00:00Z"
+  generation: 1
+  name: policy3
+  uid: 00000000-0000-0000-0000-000000000013
+spec:
+  destinationCIDRs:
+  - 198.18.0.0/15
+  egressGateway:
+    egressIP: 198.18.0.100
+    highAvailability:
+      mode: L2
+    nodeSelector:
+      matchLabels:
+        egress-gateway: "true"
+  selectors:
+  - podSelector:
+      matchLabels:
+        foo: bar
+-- ciliumendpoint1.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumEndpoint
+metadata:
+  generation: 1
+  labels:
+    name: client1
+    foo: bar
+  name: client1-795488bf5-2tplm
+  namespace: test1
+  uid: 7c22952d-25a0-409d-952c-60895b5c2a90
+status:
+  id: 2000
+  identity:
+    id: 1000
+    labels:
+    - k8s:foo=bar
+  networking:
+    addressing:
+    - ipv4: 10.244.3.91
+      ipv6: fd00:10:244:3::9c94
+    node: 172.18.0.5
+  state: ready
+-- lease-node2.yaml --
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  labels:
+    egress-gateway.cilium.io/ha-lease: "true"
+  name: cilium-egw-ha-egress-gateway-in-true-c6eb3b2316
+  namespace: kube-system
+spec:
+  acquireTime: "2026-01-01T00:00:00.000000Z"
+  holderIdentity: node2
+  leaseDurationSeconds: 3600
+  leaseTransitions: 2
+  renewTime: "2026-01-01T00:00:00.000000Z"
+-- lease-released.yaml --
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  labels:
+    egress-gateway.cilium.io/ha-lease: "true"
+  name: cilium-egw-ha-egress-gateway-in-true-c6eb3b2316
+  namespace: kube-system
+spec:
+  acquireTime: "2026-01-01T00:00:00.000000Z"
+  holderIdentity: ""
+  leaseDurationSeconds: 1
+  leaseTransitions: 2
+  renewTime: "2026-01-01T00:00:00.000000Z"
+-- device-eth0.yaml --
+index: 1
+name: eth0
+addrs:
+  - addr: 198.51.100.1
+type: veth
+flags: 1 # admin-up
+operstatus: up
+selected: true
+-- device-eth1.yaml --
+index: 2
+name: eth1
+addrs:
+  - addr: 192.0.2.2
+type: veth
+flags: 1 # admin-up
+operstatus: up
+selected: true
+-- device-eth2.yaml --
+index: 3
+name: eth2
+addrs:
+  - addr: 203.0.113.2
+type: veth
+flags: 1 # admin-up
+operstatus: up
+selected: true
+-- device-eth2-down.yaml --
+index: 3
+name: eth2
+addrs:
+  - addr: 203.0.113.2
+type: veth
+flags: 1 # admin-up
+operstatus: down
+selected: true
+-- route-default.yaml --
+# The default route leaves through eth0: table 254 (main) / type 1 (unicast) /
+# scope 0 (universe).
+table: 254
+type: 1
+scope: 0
+linkindex: 1
+dst: 0.0.0.0/0
+gw: 198.51.100.254
+-- route-eth1.yaml --
+# The network of the first egress IP is directly connected to eth1: table 254
+# (main) / type 1 (unicast) / scope 253 (link).
+table: 254
+type: 1
+scope: 253
+linkindex: 2
+dst: 192.0.2.0/24
+-- route-eth2.yaml --
+# The network of the second egress IP is directly connected to eth2.
+table: 254
+type: 1
+scope: 253
+linkindex: 3
+dst: 203.0.113.0/24

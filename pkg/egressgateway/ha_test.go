@@ -6,16 +6,20 @@
 package egressgateway
 
 import (
+	"net"
 	"net/netip"
 	"strings"
 	"testing"
 
 	"github.com/cilium/hive/hivetest"
+	"github.com/cilium/statedb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 
+	"github.com/cilium/cilium/pkg/datapath/tables"
 	"github.com/cilium/cilium/pkg/defaults"
 	iputil "github.com/cilium/cilium/pkg/ip"
 	v2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
@@ -273,6 +277,36 @@ func TestParseCEGP_highAvailability(t *testing.T) {
 			want: &haGatewayConfig{mode: v2.EgressGatewayHAModeBGP, group: group},
 		},
 		{
+			name: "L2 mode",
+			gateway: v2.EgressGateway{
+				NodeSelector:     nodeSelector,
+				EgressIP:         "192.0.2.100",
+				HighAvailability: &v2.EgressGatewayHighAvailability{Mode: v2.EgressGatewayHAModeL2},
+			},
+			want: &haGatewayConfig{mode: v2.EgressGatewayHAModeL2, group: group},
+		},
+		{
+			name: "L2 mode with an interface",
+			gateway: v2.EgressGateway{
+				NodeSelector: nodeSelector,
+				EgressIP:     "192.0.2.100",
+				HighAvailability: &v2.EgressGatewayHighAvailability{
+					Mode:      v2.EgressGatewayHAModeL2,
+					Interface: "eth1",
+				},
+			},
+			want: &haGatewayConfig{mode: v2.EgressGatewayHAModeL2, iface: "eth1", group: group},
+		},
+		{
+			name: "L2 mode with an IPv6 egress IP",
+			gateway: v2.EgressGateway{
+				NodeSelector:     nodeSelector,
+				EgressIP:         "2001:db8::100",
+				HighAvailability: &v2.EgressGatewayHighAvailability{Mode: v2.EgressGatewayHAModeL2},
+			},
+			want: &haGatewayConfig{mode: v2.EgressGatewayHAModeL2, group: group},
+		},
+		{
 			name: "no egress IP",
 			gateway: v2.EgressGateway{
 				NodeSelector:     nodeSelector,
@@ -332,7 +366,7 @@ func TestParseCEGP_highAvailability(t *testing.T) {
 				Interface:        "eth1",
 				HighAvailability: &v2.EgressGatewayHighAvailability{Mode: v2.EgressGatewayHAModeBGP},
 			},
-			wantErr: "highly available gateways can't specify an interface",
+			wantErr: "highly available gateways can't specify an interface, use highAvailability.interface instead",
 		},
 		{
 			name: "interface of the gateway and egress IP",
@@ -342,7 +376,19 @@ func TestParseCEGP_highAvailability(t *testing.T) {
 				EgressIP:         "192.0.2.100",
 				HighAvailability: &v2.EgressGatewayHighAvailability{Mode: v2.EgressGatewayHAModeBGP},
 			},
-			wantErr: "highly available gateways can't specify an interface",
+			wantErr: "highly available gateways can't specify an interface, use highAvailability.interface instead",
+		},
+		{
+			name: "BGP mode with an interface",
+			gateway: v2.EgressGateway{
+				NodeSelector: nodeSelector,
+				EgressIP:     "192.0.2.100",
+				HighAvailability: &v2.EgressGatewayHighAvailability{
+					Mode:      v2.EgressGatewayHAModeBGP,
+					Interface: "eth1",
+				},
+			},
+			wantErr: "highAvailability.interface can only be set in L2 mode",
 		},
 		{
 			name: "unknown mode",
@@ -420,6 +466,348 @@ func TestParseCEGP_highAvailability(t *testing.T) {
 	}
 }
 
+func TestHAManager_resolveL2Interface(t *testing.T) {
+	const (
+		eth0 = iota + 1
+		eth1
+		eth2
+		down
+		lowerDown
+		unknown
+		haDevice
+	)
+
+	// The devices table holds the operational state the way it is rendered
+	// by the netlink package.
+	operState := func(state netlink.LinkOperState) string {
+		return state.String()
+	}
+
+	devices := []*tables.Device{
+		{Index: eth0, Name: "eth0", Flags: net.FlagUp, OperStatus: operState(netlink.OperUp)},
+		{Index: eth1, Name: "eth1", Flags: net.FlagUp, OperStatus: operState(netlink.OperUp)},
+		{Index: eth2, Name: "eth2", Flags: net.FlagUp, OperStatus: operState(netlink.OperUp)},
+		{Index: down, Name: "down", OperStatus: operState(netlink.OperDown)},
+		{Index: lowerDown, Name: "lowerdown", Flags: net.FlagUp, OperStatus: operState(netlink.OperLowerLayerDown)},
+		{Index: unknown, Name: "unknown", Flags: net.FlagUp, OperStatus: operState(netlink.OperUnknown)},
+		{Index: haDevice, Name: defaults.EgressGatewayHADevice, Flags: net.FlagUp, OperStatus: operState(netlink.OperUnknown)},
+	}
+
+	route := func(linkIndex int, dst string, opts ...func(*tables.Route)) *tables.Route {
+		r := &tables.Route{
+			Table:     tables.RT_TABLE_MAIN,
+			LinkIndex: linkIndex,
+			Type:      tables.RTN_UNICAST,
+			Scope:     tables.RT_SCOPE_LINK,
+			Dst:       netip.MustParsePrefix(dst),
+		}
+		for _, opt := range opts {
+			opt(r)
+		}
+		return r
+	}
+	via := func(gw string) func(*tables.Route) {
+		return func(r *tables.Route) {
+			r.Gw = netip.MustParseAddr(gw)
+			r.Scope = tables.RT_SCOPE_UNIVERSE
+		}
+	}
+	priority := func(priority int) func(*tables.Route) {
+		return func(r *tables.Route) { r.Priority = priority }
+	}
+	table := func(table tables.RouteTable) func(*tables.Route) {
+		return func(r *tables.Route) { r.Table = table }
+	}
+	routeType := func(typ tables.RouteType) func(*tables.Route) {
+		return func(r *tables.Route) { r.Type = typ }
+	}
+	scope := func(scope tables.RouteScope) func(*tables.Route) {
+		return func(r *tables.Route) { r.Scope = scope }
+	}
+
+	tests := []struct {
+		name   string
+		routes []*tables.Route
+		ip     string
+		iface  string
+
+		wantName  string
+		wantIndex int
+		wantErr   string
+	}{
+		{
+			name:      "configured interface",
+			ip:        "192.0.2.100",
+			iface:     "eth1",
+			wantName:  "eth1",
+			wantIndex: eth1,
+		},
+		{
+			name: "configured interface wins over the routes",
+			routes: []*tables.Route{
+				route(eth0, "192.0.2.0/24"),
+			},
+			ip:        "192.0.2.100",
+			iface:     "eth1",
+			wantName:  "eth1",
+			wantIndex: eth1,
+		},
+		{
+			name:    "configured interface does not exist",
+			ip:      "192.0.2.100",
+			iface:   "eth9",
+			wantErr: "interface eth9 not found",
+		},
+		{
+			name:      "configured interface is administratively down",
+			ip:        "192.0.2.100",
+			iface:     "down",
+			wantName:  "down",
+			wantIndex: down,
+			wantErr:   "interface down is down",
+		},
+		{
+			name:      "configured interface has no carrier",
+			ip:        "192.0.2.100",
+			iface:     "lowerdown",
+			wantName:  "lowerdown",
+			wantIndex: lowerDown,
+			wantErr:   "interface lowerdown is down",
+		},
+		{
+			name:      "configured interface does not report its state",
+			ip:        "192.0.2.100",
+			iface:     "unknown",
+			wantName:  "unknown",
+			wantIndex: unknown,
+		},
+		{
+			name: "interface connected to the network of the egress IP",
+			routes: []*tables.Route{
+				route(eth0, "0.0.0.0/0", via("198.51.100.254")),
+				route(eth0, "198.51.100.0/24"),
+				route(eth1, "192.0.2.0/24"),
+			},
+			ip:        "192.0.2.100",
+			wantName:  "eth1",
+			wantIndex: eth1,
+		},
+		{
+			name: "interface connected to the network of the egress IP is down",
+			routes: []*tables.Route{
+				route(eth0, "0.0.0.0/0", via("198.51.100.254")),
+				route(lowerDown, "192.0.2.0/24"),
+			},
+			ip:        "192.0.2.100",
+			wantName:  "lowerdown",
+			wantIndex: lowerDown,
+			wantErr:   "interface lowerdown is down",
+		},
+		{
+			name: "most specific network wins",
+			routes: []*tables.Route{
+				route(eth0, "192.0.2.0/24"),
+				route(eth1, "192.0.2.96/27"),
+				route(eth2, "192.0.2.0/25"),
+			},
+			ip:        "192.0.2.100",
+			wantName:  "eth1",
+			wantIndex: eth1,
+		},
+		{
+			name: "lowest priority wins among equal networks",
+			routes: []*tables.Route{
+				route(eth0, "192.0.2.0/24", priority(200)),
+				route(eth1, "192.0.2.0/24", priority(100)),
+				route(eth2, "192.0.2.0/24", priority(300)),
+			},
+			ip:        "192.0.2.100",
+			wantName:  "eth1",
+			wantIndex: eth1,
+		},
+		{
+			name: "lowest interface index wins among equal routes",
+			routes: []*tables.Route{
+				route(eth2, "192.0.2.0/24"),
+				route(eth1, "192.0.2.0/24"),
+			},
+			ip:        "192.0.2.100",
+			wantName:  "eth1",
+			wantIndex: eth1,
+		},
+		{
+			name: "network reachable through a router is not connected",
+			routes: []*tables.Route{
+				route(eth0, "198.51.100.0/24"),
+				route(eth1, "192.0.2.0/24", via("203.0.113.1")),
+				route(eth1, "203.0.113.0/24"),
+			},
+			ip:      "192.0.2.100",
+			wantErr: "no interface connected to the network of 192.0.2.100 found, set highAvailability.interface",
+		},
+		{
+			name: "interface of the default route is not used as fallback",
+			routes: []*tables.Route{
+				route(eth1, "0.0.0.0/0", via("198.51.100.254")),
+				route(eth1, "198.51.100.0/24"),
+				route(eth0, "203.0.113.0/24"),
+			},
+			ip:      "192.0.2.100",
+			wantErr: "no interface connected to the network of 192.0.2.100 found, set highAvailability.interface",
+		},
+		{
+			name: "default route without a router is a connected network",
+			routes: []*tables.Route{
+				route(eth0, "0.0.0.0/0", via("198.51.100.254"), priority(100)),
+				route(eth1, "0.0.0.0/0", priority(200)),
+			},
+			ip:        "192.0.2.100",
+			wantName:  "eth1",
+			wantIndex: eth1,
+		},
+		{
+			name: "more specific network wins over a default route without a router",
+			routes: []*tables.Route{
+				route(eth0, "0.0.0.0/0", priority(1)),
+				route(eth1, "192.0.2.0/24", priority(1000)),
+			},
+			ip:        "192.0.2.100",
+			wantName:  "eth1",
+			wantIndex: eth1,
+		},
+		{
+			name:    "no routes",
+			ip:      "192.0.2.100",
+			wantErr: "no interface connected to the network of 192.0.2.100 found, set highAvailability.interface",
+		},
+		{
+			name: "no matching route",
+			routes: []*tables.Route{
+				route(eth0, "198.51.100.0/24"),
+				route(eth1, "203.0.113.0/24", via("198.51.100.254")),
+				route(eth1, "::/0", via("2001:db8::1")),
+				route(eth1, "2001:db8::/64"),
+			},
+			ip:      "192.0.2.100",
+			wantErr: "no interface connected to the network of 192.0.2.100 found, set highAvailability.interface",
+		},
+		{
+			name: "only the main routing table is used",
+			routes: []*tables.Route{
+				route(eth0, "192.0.2.0/24", table(tables.RT_TABLE_LOCAL)),
+				route(eth0, "192.0.2.100/32", table(tables.RT_TABLE_LOCAL), routeType(tables.RTN_LOCAL), scope(tables.RT_SCOPE_HOST)),
+				route(eth2, "192.0.2.0/24", table(2004)),
+				route(eth2, "0.0.0.0/0", table(2004), via("192.0.2.1")),
+				route(eth1, "192.0.2.0/24"),
+			},
+			ip:        "192.0.2.100",
+			wantName:  "eth1",
+			wantIndex: eth1,
+		},
+		{
+			name: "only unicast routes are used",
+			routes: []*tables.Route{
+				route(eth0, "192.0.2.0/25", routeType(tables.RTN_BLACKHOLE)),
+				route(eth2, "192.0.2.0/26", routeType(tables.RTN_UNREACHABLE)),
+				route(eth1, "192.0.2.0/24"),
+			},
+			ip:        "192.0.2.100",
+			wantName:  "eth1",
+			wantIndex: eth1,
+		},
+		{
+			name: "routes of unknown interfaces are ignored",
+			routes: []*tables.Route{
+				route(100, "192.0.2.0/25"),
+				route(0, "192.0.2.0/26"),
+				route(eth1, "192.0.2.0/24"),
+			},
+			ip:        "192.0.2.100",
+			wantName:  "eth1",
+			wantIndex: eth1,
+		},
+		{
+			name: "routes of the device used in BGP mode are ignored",
+			routes: []*tables.Route{
+				route(haDevice, "192.0.2.100/32"),
+				route(haDevice, "0.0.0.0/0", priority(1)),
+				route(eth1, "192.0.2.0/24"),
+			},
+			ip:        "192.0.2.100",
+			wantName:  "eth1",
+			wantIndex: eth1,
+		},
+		{
+			name: "IPv6: interface connected to the network of the egress IP",
+			routes: []*tables.Route{
+				route(eth0, "::/0", via("fe80::1"), priority(1024)),
+				route(eth0, "2001:db8:1::/64", scope(tables.RT_SCOPE_UNIVERSE), priority(256)),
+				route(eth1, "2001:db8:2::/64", scope(tables.RT_SCOPE_UNIVERSE), priority(256)),
+				route(eth0, "fe80::/64", scope(tables.RT_SCOPE_UNIVERSE), priority(256)),
+				route(eth1, "fe80::/64", scope(tables.RT_SCOPE_UNIVERSE), priority(256)),
+				route(eth2, "0.0.0.0/0", via("198.51.100.254")),
+			},
+			ip:        "2001:db8:2::100",
+			wantName:  "eth1",
+			wantIndex: eth1,
+		},
+		{
+			name: "IPv6: interface of the default route is not used as fallback",
+			routes: []*tables.Route{
+				route(eth1, "::/0", via("fe80::1"), priority(1024)),
+				route(eth1, "2001:db8:1::/64", scope(tables.RT_SCOPE_UNIVERSE), priority(256)),
+				route(eth0, "0.0.0.0/0", via("198.51.100.254")),
+				route(eth0, "192.0.2.0/24"),
+			},
+			ip:      "2001:db8:2::100",
+			wantErr: "no interface connected to the network of 2001:db8:2::100 found, set highAvailability.interface",
+		},
+		{
+			name: "IPv6: no matching route",
+			routes: []*tables.Route{
+				route(eth0, "0.0.0.0/0"),
+				route(eth1, "2001:db8:1::/64", scope(tables.RT_SCOPE_UNIVERSE), priority(256)),
+			},
+			ip:      "2001:db8:2::100",
+			wantErr: "no interface connected to the network of 2001:db8:2::100 found, set highAvailability.interface",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := statedb.New()
+			deviceTable, err := tables.NewDeviceTable(db)
+			require.NoError(t, err)
+			routeTable, err := tables.NewRouteTable(db)
+			require.NoError(t, err)
+
+			txn := db.WriteTxn(deviceTable, routeTable)
+			for _, dev := range devices {
+				_, _, err := deviceTable.Insert(txn, dev)
+				require.NoError(t, err)
+			}
+			for _, r := range tt.routes {
+				_, _, err := routeTable.Insert(txn, r)
+				require.NoError(t, err)
+			}
+			txn.Commit()
+
+			ha := &haManager{
+				manager: &Manager{
+					db:          db,
+					deviceTable: deviceTable,
+				},
+				routeTable: routeTable,
+			}
+
+			name, index, reason := ha.resolveL2Interface(db.ReadTxn(), netip.MustParseAddr(tt.ip), tt.iface)
+			assert.Equal(t, tt.wantName, name)
+			assert.Equal(t, tt.wantIndex, index)
+			assert.Equal(t, tt.wantErr, reason)
+		})
+	}
+}
+
 func TestParseCEGP_mappedEgressIP(t *testing.T) {
 	// An IPv4-mapped IPv6 address is the same address as the IPv4 address it
 	// maps: both forms have to be treated as the same egress IP.
@@ -454,6 +842,7 @@ type haTestPolicy struct {
 	created    time.Time
 	egressIP   string
 	mode       v2.EgressGatewayHAMode
+	iface      string
 	nodeLabels map[string]string
 }
 
@@ -473,9 +862,12 @@ func (p haTestPolicy) config(t *testing.T) *PolicyConfig {
 			}},
 			DestinationCIDRs: []iputil.Prefix{iputil.PrefixFrom(netip.MustParsePrefix("0.0.0.0/0"))},
 			EgressGateway: &v2.EgressGateway{
-				NodeSelector:     &slimv1.LabelSelector{MatchLabels: p.nodeLabels},
-				EgressIP:         p.egressIP,
-				HighAvailability: &v2.EgressGatewayHighAvailability{Mode: p.mode},
+				NodeSelector: &slimv1.LabelSelector{MatchLabels: p.nodeLabels},
+				EgressIP:     p.egressIP,
+				HighAvailability: &v2.EgressGatewayHighAvailability{
+					Mode:      p.mode,
+					Interface: p.iface,
+				},
 			},
 		},
 	})
@@ -503,6 +895,7 @@ func newTestHAManager(t *testing.T, policies ...haTestPolicy) *haManager {
 		groups:                make(map[string]*haGroup),
 		entries:               make(map[haEntryKey]*haEntry),
 		owners:                make(map[netip.Addr]haAddressOwner),
+		assignable:            make(map[haAssignableKey]struct{}),
 	}
 }
 
@@ -530,6 +923,8 @@ func TestHAManager_buildGroups(t *testing.T) {
 		wantOwner string
 		// wantConflicts are the policies which can't use the egress IP.
 		wantConflicts []string
+		// wantOverridden are the policies whose settings are not used.
+		wantOverridden []string
 	}{
 		{
 			name: "single policy",
@@ -575,6 +970,16 @@ func TestHAManager_buildGroups(t *testing.T) {
 			wantOwner:     "policy2",
 			wantConflicts: []string{"policy3"},
 		},
+		{
+			name: "settings of the oldest policy are used",
+			policies: []haTestPolicy{
+				{name: "policy1", created: newer, mode: v2.EgressGatewayHAModeBGP, nodeLabels: zoneA},
+				{name: "policy2", created: older, mode: v2.EgressGatewayHAModeL2, iface: "eth1", nodeLabels: zoneA},
+				{name: "policy3", created: newer, mode: v2.EgressGatewayHAModeL2, nodeLabels: zoneA},
+			},
+			wantOwner:      "policy2",
+			wantOverridden: []string{"policy1", "policy3"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -594,8 +999,9 @@ func TestHAManager_buildGroups(t *testing.T) {
 				require.NotNil(t, addr, "the egress IP does not belong to the group of %s", tt.wantOwner)
 				assert.Equal(t, owner.key, addr.owner)
 				assert.Equal(t, owner.mode, addr.mode)
+				assert.Equal(t, owner.iface, addr.iface)
 
-				var conflicts []string
+				var conflicts, overridden []string
 				for _, p := range tt.policies {
 					e := ha.entries[entryKey(p.name)]
 					require.NotNil(t, e)
@@ -604,8 +1010,12 @@ func TestHAManager_buildGroups(t *testing.T) {
 						assert.Contains(t, e.conflict, "is already used by policy "+tt.wantOwner)
 						assert.NotContains(t, e.group.addrs, netip.MustParseAddr(egressIP))
 					}
+					if e.overridden {
+						overridden = append(overridden, p.name)
+					}
 				}
 				assert.ElementsMatch(t, tt.wantConflicts, conflicts)
+				assert.ElementsMatch(t, tt.wantOverridden, overridden)
 			}
 		})
 	}
@@ -698,10 +1108,17 @@ func TestHAManager_bindNotBefore(t *testing.T) {
 }
 
 func TestHAManager_resolveCandidacy(t *testing.T) {
-	const noDevice = "dummy devices are not supported"
+	const (
+		noDevice    = "dummy devices are not supported"
+		down        = "interface eth1 is down"
+		unconnected = "no interface connected to the network of 203.0.113.50 found, set highAvailability.interface"
+	)
 
 	usable := &haAddress{mode: v2.EgressGatewayHAModeBGP, ifName: defaults.EgressGatewayHADevice, ifIndex: 1000}
-	unusable := &haAddress{mode: v2.EgressGatewayHAModeBGP, ifName: defaults.EgressGatewayHADevice, ifErr: noDevice}
+	unusable := &haAddress{mode: v2.EgressGatewayHAModeBGP, ifName: defaults.EgressGatewayHADevice, ifErr: noDevice, ifFailed: true}
+	usableL2 := &haAddress{mode: v2.EgressGatewayHAModeL2, ifName: "eth1", ifIndex: 2}
+	downL2 := &haAddress{mode: v2.EgressGatewayHAModeL2, ifName: "eth1", ifIndex: 2, ifErr: down, ifFailed: true}
+	unconnectedL2 := &haAddress{mode: v2.EgressGatewayHAModeL2, ifErr: unconnected}
 
 	tests := []struct {
 		name       string
@@ -710,6 +1127,7 @@ func TestHAManager_resolveCandidacy(t *testing.T) {
 		addrs      []*haAddress
 
 		wantCandidate bool
+		wantDegraded  bool
 		wantStatus    string
 	}{
 		{
@@ -740,6 +1158,38 @@ func TestHAManager_resolveCandidacy(t *testing.T) {
 			wantStatus: noDevice,
 		},
 		{
+			name:          "all egress IPs can be assigned, in both modes",
+			addrs:         []*haAddress{usable, usableL2},
+			wantCandidate: true,
+		},
+		{
+			name:       "interface of an egress IP is down",
+			addrs:      []*haAddress{usableL2, downL2},
+			wantStatus: down,
+		},
+		{
+			// The egress IP may not be assignable on any node. The other
+			// gateways of the group must keep working, on a node which is
+			// able to serve all the egress IPs if there is one.
+			name:          "no interface for one of the egress IPs",
+			addrs:         []*haAddress{usableL2, unconnectedL2},
+			wantCandidate: true,
+			wantDegraded:  true,
+		},
+		{
+			name: "no interface for any of the egress IPs",
+			addrs: []*haAddress{
+				unconnectedL2,
+				{mode: v2.EgressGatewayHAModeL2, ifErr: "interface eth9 not found"},
+			},
+			wantStatus: unconnected,
+		},
+		{
+			name:       "interface of an egress IP is down, no interface for another one",
+			addrs:      []*haAddress{unconnectedL2, downL2, usableL2},
+			wantStatus: down,
+		},
+		{
 			// All the egress IPs of the gateways are used by other groups.
 			name: "no egress IPs",
 		},
@@ -768,9 +1218,75 @@ func TestHAManager_resolveCandidacy(t *testing.T) {
 
 			ha.resolveCandidacyLocked(g, localNode)
 			assert.Equal(t, tt.wantCandidate, g.candidate)
+			assert.Equal(t, tt.wantDegraded, g.degraded)
 			assert.Equal(t, tt.wantStatus, g.status)
 		})
 	}
+}
+
+// A node gives up a group when it loses the ability to assign one of its
+// egress IPs, but not because of an egress IP it never could assign.
+func TestHAManager_trackAssignable(t *testing.T) {
+	const unconnected = "no interface connected to the network found"
+
+	var (
+		ip1 = netip.MustParseAddr("192.0.2.10")
+		ip2 = netip.MustParseAddr("198.51.100.10")
+		ip3 = netip.MustParseAddr("203.0.113.10")
+	)
+
+	ha := newTestHAManager(t)
+
+	// reconcile tells the manager about a group with the given egress IPs,
+	// some of which can't be assigned on the local node, and returns whether
+	// the local node gives up the group.
+	type address struct {
+		ip           netip.Addr
+		iface        string
+		unassignable bool
+	}
+	reconcile := func(selected bool, addrs ...address) bool {
+		g := &haGroup{key: "group", leaseName: "lease", selected: selected, addrs: make(map[netip.Addr]*haAddress)}
+		for _, a := range addrs {
+			addr := &haAddress{addr: a.ip, mode: v2.EgressGatewayHAModeL2, iface: a.iface}
+			if a.unassignable {
+				addr.ifErr = unconnected
+			}
+			g.addrs[a.ip] = addr
+		}
+		ha.groups = map[string]*haGroup{g.key: g}
+
+		ha.trackAssignableLocked()
+		return g.lost
+	}
+
+	// Nothing is known about the past of the egress IPs at first: an egress
+	// IP which can't be assigned has not been lost.
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2, unassignable: true}))
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2, unassignable: true}))
+
+	// Neither has the egress IP of a gateway which has just been added.
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2, unassignable: true}, address{ip: ip3, unassignable: true}))
+
+	// An egress IP which could be assigned is lost. The local node only gives
+	// up the group once.
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2}))
+	assert.True(t, reconcile(true, address{ip: ip1}, address{ip: ip2, unassignable: true}))
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2, unassignable: true}))
+
+	// The egress IP comes back, and it is lost again.
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2}))
+	assert.True(t, reconcile(true, address{ip: ip1}, address{ip: ip2, unassignable: true}))
+
+	// An egress IP whose gateway asks for another device has not been lost:
+	// it could not be assigned the way it has to be now.
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2}))
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2, iface: "eth9", unassignable: true}))
+
+	// Nothing is assigned on a node which is not selected.
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2}))
+	assert.False(t, reconcile(false, address{ip: ip1}, address{ip: ip2}))
+	assert.False(t, reconcile(true, address{ip: ip1}, address{ip: ip2, unassignable: true}))
 }
 
 func TestHAManager_addressLifetime(t *testing.T) {
