@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package orchestrator
 
 import (
@@ -14,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	cmtypes "github.com/cilium/cilium/pkg/clustermesh/types"
+	"github.com/cilium/cilium/pkg/datapath/config"
 	fakeconnector "github.com/cilium/cilium/pkg/datapath/connector/fake"
 	fakeipsec "github.com/cilium/cilium/pkg/datapath/linux/ipsec/fake"
 	"github.com/cilium/cilium/pkg/datapath/linux/sysctl"
@@ -121,6 +124,67 @@ func TestDirectRoutingDeviceHasAddr(t *testing.T) {
 			assert.Equal(t, tt.want, directRoutingDeviceHasAddr(dev))
 		})
 	}
+}
+
+// TestDatapathNodeAddresses checks that the addresses the datapath does not
+// make use of are not part of its configuration: adding or removing such an
+// address must not reinitialize the datapath.
+func TestDatapathNodeAddresses(t *testing.T) {
+	db := statedb.New()
+	nodeAddrs, err := tables.NewNodeAddressTable(db)
+	require.NoError(t, err)
+
+	primary := tables.NodeAddress{
+		Addr:       netip.MustParseAddr("192.0.2.1"),
+		Primary:    true,
+		NodePort:   true,
+		DeviceName: "eth0",
+	}
+	masquerade := tables.NodeAddress{
+		Addr:       netip.MustParseAddr("192.0.2.1"),
+		Primary:    true,
+		DeviceName: tables.WildcardDeviceName,
+	}
+	nodePort := tables.NodeAddress{
+		Addr:       netip.MustParseAddr("198.51.100.1"),
+		NodePort:   true,
+		DeviceName: "eth1",
+	}
+	secondary := tables.NodeAddress{
+		Addr:       netip.MustParseAddr("192.0.2.2"),
+		DeviceName: "eth0",
+	}
+
+	insert := func(addrs ...tables.NodeAddress) {
+		t.Helper()
+		wtxn := db.WriteTxn(nodeAddrs)
+		for _, addr := range addrs {
+			_, _, err := nodeAddrs.Insert(wtxn, addr)
+			require.NoError(t, err)
+		}
+		wtxn.Commit()
+	}
+	newConfig := func() *config.Config {
+		return &config.Config{
+			NodeAddresses: datapathNodeAddresses(nodeAddrs.All(db.ReadTxn())),
+		}
+	}
+
+	insert(primary, masquerade, nodePort)
+	before := newConfig()
+	require.ElementsMatch(t, []tables.NodeAddress{primary, masquerade, nodePort}, before.NodeAddresses)
+
+	// An address which is neither a primary nor a NodePort address does not
+	// change the configuration.
+	insert(secondary)
+	require.True(t, before.DeepEqual(newConfig()))
+
+	// An address which becomes a NodePort address does.
+	secondary.NodePort = true
+	insert(secondary)
+	after := newConfig()
+	require.False(t, before.DeepEqual(after))
+	require.ElementsMatch(t, []tables.NodeAddress{primary, masquerade, nodePort, secondary}, after.NodeAddresses)
 }
 
 // TestNewLocalNodeConfigNoGoroutineLeak is a regression test for
