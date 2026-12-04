@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission.
+
 package egressgateway
 
 import (
@@ -87,6 +89,7 @@ func TestPrivilegedScripts(t *testing.T) {
 				tunnel.Cell,
 
 				testCell,
+				haTestCell,
 
 				cell.Config(metrics.RegistryConfig{}),
 				cmtypes.ClusterInfoCell,
@@ -107,6 +110,7 @@ func TestPrivilegedScripts(t *testing.T) {
 							EnableEgressGateway:    true,
 							IdentityAllocationMode: option.IdentityAllocationModeCRD,
 							Debug:                  false,
+							K8sNamespace:           "kube-system",
 						}
 					},
 
@@ -144,6 +148,7 @@ func TestPrivilegedScripts(t *testing.T) {
 
 			flags := pflag.NewFlagSet("", pflag.ContinueOnError)
 			h.RegisterFlags(flags)
+			require.NoError(t, flags.Parse(args), "flags.Parse")
 
 			t.Cleanup(func() {
 				assert.NoError(t, h.Stop(log, context.TODO()))

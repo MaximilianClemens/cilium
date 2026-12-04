@@ -19,9 +19,13 @@ var Cell = cell.Module(
 	"egressgateway",
 	"Egress Gateway allows originating traffic from specific addresses",
 	cell.Config(defaultConfig),
+	cell.Config(defaultHAConfig),
 	cell.Invoke(NewEgressGatewayManager),
 	cell.Provide(newPolicyResource),
-	cell.ProvidePrivate(egwTables.NewGatewayTable),
+	cell.ProvidePrivate(
+		newLeaseResource,
+		egwTables.NewGatewayTable,
+	),
 	cell.Provide(statedb.RWTable[*egwTables.Gateway].ToTable),
 	cell.Provide(func(dcfg *option.DaemonConfig) tunnel.EnablerOut {
 		if !dcfg.EnableEgressGateway {

@@ -29,6 +29,9 @@ const (
 	// status of the gateway tells why the local node is not able to forward
 	// it, if that is the case.
 	GatewayRoleActive GatewayRole = "active"
+	// GatewayRoleStandby means that the local node is a candidate of a
+	// highly available egress gateway, but not the active one.
+	GatewayRoleStandby GatewayRole = "standby"
 )
 
 // Gateway is the state of a single egress gateway of a
@@ -46,6 +49,14 @@ type Gateway struct {
 	// EgressIP is the egress IP configured in the policy. It is the zero
 	// value when the policy does not specify an egress IP for the gateway.
 	EgressIP netip.Addr
+
+	// Mode is the high availability mode of the gateway. It is empty when
+	// the gateway is not highly available.
+	Mode string
+
+	// Lease is the name of the lease used to elect the active node of a
+	// highly available gateway.
+	Lease string
 
 	// ActiveNode is the name of the node which is currently acting as
 	// gateway.
@@ -92,6 +103,8 @@ func (g *Gateway) Equal(other *Gateway) bool {
 		g.Index == other.Index &&
 		maps.Equal(g.PolicyLabels, other.PolicyLabels) &&
 		g.EgressIP == other.EgressIP &&
+		g.Mode == other.Mode &&
+		g.Lease == other.Lease &&
 		g.ActiveNode == other.ActiveNode &&
 		g.GatewayIP == other.GatewayIP &&
 		g.Role == other.Role &&
@@ -105,10 +118,12 @@ func (*Gateway) TableHeader() []string {
 		"Policy",
 		"Index",
 		"EgressIP",
+		"Mode",
 		"ActiveNode",
 		"GatewayIP",
 		"Role",
 		"Interface",
+		"Lease",
 		"Status",
 	}
 }
@@ -126,10 +141,12 @@ func (g *Gateway) TableRow() []string {
 		g.PolicyName,
 		strconv.Itoa(g.Index),
 		showAddr(g.EgressIP),
+		g.Mode,
 		g.ActiveNode,
 		showAddr(g.GatewayIP),
 		string(g.Role),
 		g.Interface,
+		g.Lease,
 		g.Status,
 	}
 }

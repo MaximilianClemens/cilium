@@ -1,0 +1,208 @@
+#! --enable-egress-gateway-ha --egress-gateway-ha-lease-duration=15s --egress-gateway-ha-renew-deadline=10s --egress-gateway-ha-retry-period=500ms --egress-gateway-reconciliation-trigger-interval=100ms
+
+# This file was not reviewed by a human before submission.
+
+hive start
+
+db/initialized
+
+# The device dedicated to the egress IPs can't be set up on the local node.
+egress/ha-device-failures on
+
+# Add the nodes, an endpoint and a policy with a highly available gateway in BGP mode.
+k8s/add ciliumnode1.yaml ciliumnode2.yaml
+k8s/add ciliumendpoint1.yaml
+k8s/add policy1.yaml
+
+# The local node is not able to act as gateway.
+db/cmp --timeout=10s egress-gateways gateways.expected.none
+
+# It does not take part in the election: a node which is not able to assign the
+# egress IP must not keep the other nodes from becoming the active gateway.
+! k8s/get leases kube-system/cilium-egw-ha-egress-gateway-in-true-c6eb3b2316
+
+# Matching traffic is dropped for as long as there is no active gateway. The
+# policy points to the local node without an egress IP: this makes the datapath
+# drop the traffic of the local endpoints as well as the traffic another node
+# might still send to the local node.
+egress/policy-maps-dump policymap.actual
+* cmp policymap.actual policymap.expected.none
+
+# Another node acquires the lease.
+k8s/add lease-node2.yaml
+
+# Matching traffic is forwarded to the active gateway.
+db/cmp --timeout=10s egress-gateways gateways.expected.node2
+egress/policy-maps-dump policymap.actual
+* cmp policymap.actual policymap.expected.node2
+
+# The device can be set up again, and the other node releases the lease.
+egress/ha-device-failures off
+k8s/update lease-released.yaml
+
+# The local node takes over.
+db/cmp --timeout=10s egress-gateways gateways.expected.active
+
+# The egress IP is assigned to the device.
+egress/ha-addresses addresses.actual
+* cmp addresses.actual addresses.expected
+
+# Matching traffic leaves through the local node with the egress IP.
+egress/policy-maps-dump policymap.actual
+* cmp policymap.actual policymap.expected.active
+
+# The device can't be set up anymore, which is noticed by the next reconciliation.
+egress/ha-device-failures on
+k8s/add policy2.yaml
+
+# The local node is not able to act as gateway anymore.
+db/cmp --timeout=10s egress-gateways gateways.expected.failed
+
+# The egress IP is removed.
+egress/ha-addresses addresses.actual
+* empty addresses.actual
+
+# The lease is released for the other nodes to take over.
+k8s/get leases kube-system/cilium-egw-ha-egress-gateway-in-true-c6eb3b2316 -o lease.actual
+* grep 'holderIdentity: ""' lease.actual
+
+-- gateways.expected.none --
+Policy    Index   EgressIP        Mode   ActiveNode   GatewayIP   Role   Interface   Status
+policy1   0       198.51.100.10   BGP                             none               dummy devices are not supported
+-- gateways.expected.node2 --
+Policy    Index   EgressIP        Mode   ActiveNode   GatewayIP    Role   Interface   Status
+policy1   0       198.51.100.10   BGP    node2        172.18.0.4   none               dummy devices are not supported
+-- gateways.expected.active --
+Policy    Index   EgressIP        Mode   ActiveNode   GatewayIP    Role     Interface       Status
+policy1   0       198.51.100.10   BGP    localnode1   172.18.0.3   active   cilium_egw_ha
+-- gateways.expected.failed --
+Policy    Index   EgressIP        Mode   ActiveNode   GatewayIP   Role   Interface   Status
+policy1   0       198.51.100.10   BGP                             none               dummy devices are not supported
+policy2   0       198.51.100.11   BGP                             none               dummy devices are not supported
+-- addresses.expected --
+address=198.51.100.10 device=cilium_egw_ha
+-- policymap.expected.none --
+source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=0.0.0.0 egress_ifindex=0 gateway_ip=172.18.0.3
+-- policymap.expected.node2 --
+source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=0.0.0.0 egress_ifindex=0 gateway_ip=172.18.0.4
+-- policymap.expected.active --
+source_ip=10.244.3.91 dest_cidr=0.0.0.0 egress_ip=198.51.100.10 egress_ifindex=0 gateway_ip=172.18.0.3
+-- ciliumnode1.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumNode
+metadata:
+  generation: 1
+  labels:
+    egress-gateway: "true"
+  name: localnode1
+  uid: 00000000-0000-0000-0000-000000000001
+spec:
+  addresses:
+  - ip: 172.18.0.3
+    type: InternalIP
+-- ciliumnode2.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumNode
+metadata:
+  generation: 1
+  labels:
+    egress-gateway: "true"
+  name: node2
+  uid: 00000000-0000-0000-0000-000000000002
+spec:
+  addresses:
+  - ip: 172.18.0.4
+    type: InternalIP
+-- policy1.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumEgressGatewayPolicy
+metadata:
+  generation: 1
+  name: policy1
+  uid: 00000000-0000-0000-0000-000000000011
+spec:
+  destinationCIDRs:
+  - 0.0.0.0/0
+  egressGateway:
+    egressIP: 198.51.100.10
+    highAvailability:
+      mode: BGP
+    nodeSelector:
+      matchLabels:
+        egress-gateway: "true"
+  selectors:
+  - podSelector:
+      matchLabels:
+        foo: bar
+-- policy2.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumEgressGatewayPolicy
+metadata:
+  generation: 1
+  name: policy2
+  uid: 00000000-0000-0000-0000-000000000012
+spec:
+  destinationCIDRs:
+  - 203.0.113.0/24
+  egressGateway:
+    egressIP: 198.51.100.11
+    highAvailability:
+      mode: BGP
+    nodeSelector:
+      matchLabels:
+        egress-gateway: "true"
+  selectors:
+  - podSelector:
+      matchLabels:
+        foo: bar
+-- ciliumendpoint1.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumEndpoint
+metadata:
+  generation: 1
+  labels:
+    name: client1
+    foo: bar
+  name: client1-795488bf5-2tplm
+  namespace: test1
+  uid: 7c22952d-25a0-409d-952c-60895b5c2a90
+status:
+  id: 2000
+  identity:
+    id: 1000
+    labels:
+    - k8s:foo=bar
+  networking:
+    addressing:
+    - ipv4: 10.244.3.91
+      ipv6: fd00:10:244:3::9c94
+    node: 172.18.0.5
+  state: ready
+-- lease-node2.yaml --
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  labels:
+    egress-gateway.cilium.io/ha-lease: "true"
+  name: cilium-egw-ha-egress-gateway-in-true-c6eb3b2316
+  namespace: kube-system
+spec:
+  acquireTime: "2026-01-01T00:00:00.000000Z"
+  holderIdentity: node2
+  leaseDurationSeconds: 3600
+  leaseTransitions: 1
+  renewTime: "2026-01-01T00:00:00.000000Z"
+-- lease-released.yaml --
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  labels:
+    egress-gateway.cilium.io/ha-lease: "true"
+  name: cilium-egw-ha-egress-gateway-in-true-c6eb3b2316
+  namespace: kube-system
+spec:
+  acquireTime: "2026-01-01T00:00:00.000000Z"
+  holderIdentity: ""
+  leaseDurationSeconds: 1
+  leaseTransitions: 1
+  renewTime: "2026-01-01T00:00:00.000000Z"

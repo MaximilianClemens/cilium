@@ -19,6 +19,7 @@ import (
 	"github.com/cilium/hive/cell"
 	"github.com/cilium/statedb"
 	"github.com/spf13/pflag"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/workqueue"
 
@@ -31,6 +32,7 @@ import (
 	identityCache "github.com/cilium/cilium/pkg/identity/cache"
 	"github.com/cilium/cilium/pkg/k8s"
 	cilium_api_v2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
+	k8sClient "github.com/cilium/cilium/pkg/k8s/client"
 	"github.com/cilium/cilium/pkg/k8s/resource"
 	k8sTypes "github.com/cilium/cilium/pkg/k8s/types"
 	"github.com/cilium/cilium/pkg/labels"
@@ -71,6 +73,10 @@ const (
 	eventDeleteEndpoint
 	eventUpdateNode
 	eventDeleteNode
+	// eventUpdateHA is set when the state of the highly available gateways
+	// changes: a lease got a new holder, or the local node became or stopped
+	// being the active gateway.
+	eventUpdateHA
 )
 
 type Config struct {
@@ -161,6 +167,14 @@ type Manager struct {
 	// gatewayTableInitialized marks the gateway table as initialized. It is
 	// nil once the table has been initialized.
 	gatewayTableInitialized func(statedb.WriteTxn)
+
+	// localNodeName is the name of the local node. The name set through
+	// the node package is used when empty.
+	localNodeName string
+
+	// ha manages the highly available gateways. It is nil if the feature is
+	// not enabled.
+	ha *haManager
 }
 
 type Params struct {
@@ -184,6 +198,11 @@ type Params struct {
 	DeviceTable   statedb.Table[*tables.Device]
 	NodeAddrTable statedb.Table[tables.NodeAddress]
 	GatewayTable  statedb.RWTable[*egwTables.Gateway]
+
+	HAConfig     HAConfig
+	Clientset    k8sClient.Clientset
+	Leases       resource.Resource[*coordinationv1.Lease]
+	HAAddressOps haAddressOps `optional:"true"`
 
 	Lifecycle cell.Lifecycle
 }
@@ -246,6 +265,12 @@ func newEgressGatewayManager(p Params) (*Manager, error) {
 		nodesAddresses2Labels:         make(map[string]map[string]string),
 	}
 
+	ha, err := newHAManager(p, manager)
+	if err != nil {
+		return nil, err
+	}
+	manager.ha = ha
+
 	if manager.gatewayTable != nil {
 		// The readers of the table can tell a node without any gateway from a
 		// node which does not know its gateways yet.
@@ -281,12 +306,21 @@ func newEgressGatewayManager(p Params) (*Manager, error) {
 				manager.processEvents(ctx)
 			})
 
+			if manager.ha != nil {
+				manager.ha.start()
+			}
+
 			return nil
 		},
 		OnStop: func(hc cell.HookContext) error {
 			cancel()
 
 			wg.Wait()
+
+			if manager.ha != nil {
+				// Hand over the gateways the local node is active for.
+				manager.ha.shutdown()
+			}
 			return nil
 		},
 	})
@@ -328,8 +362,21 @@ func (manager *Manager) getIdentityLabels(securityIdentity uint32) (labels.Label
 // sync with k8s and then runs the first reconciliation.
 func (manager *Manager) processEvents(ctx context.Context) {
 	var policySync, nodeSync, endpointSync bool
+
+	// The holders of the leases of the highly available gateways have to be
+	// known before the first reconciliation, as the gateways would otherwise
+	// be considered to be gone.
+	var leaseEvents <-chan resource.Event[*coordinationv1.Lease]
+	var leaseSyncWarning <-chan time.Time
+	leaseSync := true
+	if manager.ha != nil {
+		leaseSync = false
+		leaseEvents = manager.ha.leaseEvents.Events(ctx)
+		leaseSyncWarning = time.After(haLeaseSyncWarningInterval)
+	}
+
 	maybeTriggerReconcile := func() {
-		if !policySync || !nodeSync || !endpointSync {
+		if !policySync || !nodeSync || !endpointSync || !leaseSync {
 			return
 		}
 
@@ -401,6 +448,35 @@ func (manager *Manager) processEvents(ctx context.Context) {
 			} else {
 				manager.handleEndpointEvent(event)
 			}
+
+		case event, ok := <-leaseEvents:
+			if !ok {
+				leaseEvents = nil
+				continue
+			}
+			if event.Kind == resource.Sync {
+				leaseSync = true
+				maybeTriggerReconcile()
+			} else {
+				manager.ha.handleLeaseEvent(event)
+			}
+			event.Done(nil)
+
+		case <-leaseSyncWarning:
+			leaseSyncWarning = nil
+			if !leaseSync {
+				manager.logger.Warn("Still waiting for the leases of the highly available egress gateways, "+
+					"egress gateway policies are not applied until then. "+
+					"Check that the agent is allowed to list and watch leases in its namespace.",
+					logfields.K8sNamespace, manager.ha.namespace,
+				)
+
+				// The readers of the gateway table must not wait any longer
+				// for gateways which may never show up.
+				manager.Lock()
+				manager.initializeGatewayTableLocked()
+				manager.Unlock()
+			}
 		}
 	}
 }
@@ -444,6 +520,15 @@ func (manager *Manager) onAddEgressPolicy(policy *Policy) error {
 		manager.logger.Debug(
 			"Updated CiliumEgressGatewayPolicy",
 			logfields.CiliumEgressGatewayPolicyName, policy.Name,
+		)
+	}
+
+	if manager.ha == nil && config.isHighlyAvailable() {
+		manager.logger.Warn(
+			"CiliumEgressGatewayPolicy has highly available gateways, but the feature is not enabled. "+
+				"Traffic matching the policy is dropped.",
+			logfields.CiliumEgressGatewayPolicyName, policy.Name,
+			logfields.Hint, "enable the feature with --"+EnableEgressGatewayHA,
 		)
 	}
 
@@ -628,6 +713,11 @@ func (manager *Manager) relaxRPFilter() error {
 			}
 
 			ifaceName := gatewayConfig.ifaceName
+			if ifaceName == "" {
+				// The egress IP of a highly available gateway in BGP mode
+				// is not assigned to a device carrying traffic.
+				continue
+			}
 			if _, ok := ifSet[ifaceName]; !ok {
 				ifSet[ifaceName] = struct{}{}
 				sysSettings = append(sysSettings, tables.Sysctl{
@@ -823,7 +913,13 @@ func (manager *Manager) reconcileLocked() {
 		manager.updatePoliciesMatchedEndpointIDs()
 	}
 
-	if manager.eventBitmapIsSet(eventK8sSyncDone, eventAddPolicy, eventDeletePolicy, eventUpdateNode, eventDeleteNode) {
+	if manager.eventBitmapIsSet(eventK8sSyncDone, eventAddPolicy, eventDeletePolicy, eventUpdateNode, eventDeleteNode, eventUpdateHA) {
+		if manager.ha != nil {
+			// Elect the active nodes of the highly available gateways and
+			// assign the egress IPs of the ones the local node is active for.
+			manager.ha.reconcileLocked()
+		}
+
 		manager.regenerateGatewayConfigs()
 		manager.updateGatewayTableLocked()
 
@@ -873,8 +969,12 @@ func (manager *Manager) updateGatewayTableLocked() {
 				EgressIP:     policyGwc.egressIP,
 				Role:         egwTables.GatewayRoleNone,
 			}
+			if policyGwc.ha != nil {
+				gw.Mode = string(policyGwc.ha.mode)
+			}
 			if i < len(config.gatewayStates) {
 				state := &config.gatewayStates[i]
+				gw.Lease = state.lease
 				gw.ActiveNode = state.activeNode
 				gw.GatewayIP = state.gatewayIP
 				gw.Role = state.role
@@ -916,4 +1016,17 @@ func (manager *Manager) updateGatewayTableLocked() {
 	if changed {
 		txn.Commit()
 	}
+}
+
+// initializeGatewayTableLocked marks the gateway table as initialized without
+// waiting for its first update.
+func (manager *Manager) initializeGatewayTableLocked() {
+	if manager.gatewayTableInitialized == nil {
+		return
+	}
+
+	txn := manager.db.WriteTxn(manager.gatewayTable)
+	manager.gatewayTableInitialized(txn)
+	manager.gatewayTableInitialized = nil
+	txn.Commit()
 }
