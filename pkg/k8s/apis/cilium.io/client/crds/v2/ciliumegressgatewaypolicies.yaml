@@ -83,6 +83,39 @@ spec:
                     x-kubernetes-validations:
                     - message: egressIP must be a valid IP address
                       rule: self == '' || isIP(self)
+                  highAvailability:
+                    description: |-
+                      HighAvailability makes this egress gateway highly available.
+
+                      When set, the Cilium agents running on the nodes matching the
+                      NodeSelector field elect a single active gateway among themselves,
+                      instead of picking the first node in lexical order. The active gateway
+                      assigns the EgressIP to one of its network interfaces, announces it to
+                      the network and gives it up again as soon as it stops being the active
+                      gateway. All other nodes redirect the matching egress traffic to
+                      whichever node is currently active.
+
+                      All highly available gateways sharing the same NodeSelector fail over
+                      together and are always active on the same node.
+
+                      Requires the EgressIP field to be set and the Interface field to be
+                      unset, as well as the agents to be running with the
+                      --enable-egress-gateway-ha option.
+                    properties:
+                      mode:
+                        description: |-
+                          Mode selects how the egress IP is assigned to the active gateway node
+                          and how it is announced to the network.
+
+                          "BGP" assigns the egress IP to a dummy interface managed by Cilium.
+                          The egress IP is advertised to BGP peers when the policy is selected
+                          by a CiliumBGPAdvertisement of type EgressGateway.
+                        enum:
+                        - BGP
+                        type: string
+                    required:
+                    - mode
+                    type: object
                   interface:
                     description: |-
                       Interface is the network interface to which the egress IP address
@@ -102,7 +135,9 @@ spec:
                       This is a label selector which selects the node that should act as
                       egress gateway for the given policy.
                       In case multiple nodes are selected, only the first one in the
-                      lexical ordering over the node names will be used.
+                      lexical ordering over the node names will be used, unless
+                      HighAvailability is set, in which case the selected nodes elect the
+                      active gateway among themselves.
                       This field follows standard label selector semantics.
                     properties:
                       matchExpressions:
@@ -160,6 +195,13 @@ spec:
                 required:
                 - nodeSelector
                 type: object
+                x-kubernetes-validations:
+                - message: highAvailability requires egressIP to be set
+                  rule: '!has(self.highAvailability) || (has(self.egressIP) && self.egressIP.size()
+                    > 0)'
+                - message: highAvailability can't be combined with interface
+                  rule: '!has(self.highAvailability) || !has(self.interface) || self.interface.size()
+                    == 0'
               egressGateways:
                 default: []
                 description: |-
@@ -196,6 +238,39 @@ spec:
                       x-kubernetes-validations:
                       - message: egressIP must be a valid IP address
                         rule: self == '' || isIP(self)
+                    highAvailability:
+                      description: |-
+                        HighAvailability makes this egress gateway highly available.
+
+                        When set, the Cilium agents running on the nodes matching the
+                        NodeSelector field elect a single active gateway among themselves,
+                        instead of picking the first node in lexical order. The active gateway
+                        assigns the EgressIP to one of its network interfaces, announces it to
+                        the network and gives it up again as soon as it stops being the active
+                        gateway. All other nodes redirect the matching egress traffic to
+                        whichever node is currently active.
+
+                        All highly available gateways sharing the same NodeSelector fail over
+                        together and are always active on the same node.
+
+                        Requires the EgressIP field to be set and the Interface field to be
+                        unset, as well as the agents to be running with the
+                        --enable-egress-gateway-ha option.
+                      properties:
+                        mode:
+                          description: |-
+                            Mode selects how the egress IP is assigned to the active gateway node
+                            and how it is announced to the network.
+
+                            "BGP" assigns the egress IP to a dummy interface managed by Cilium.
+                            The egress IP is advertised to BGP peers when the policy is selected
+                            by a CiliumBGPAdvertisement of type EgressGateway.
+                          enum:
+                          - BGP
+                          type: string
+                      required:
+                      - mode
+                      type: object
                     interface:
                       description: |-
                         Interface is the network interface to which the egress IP address
@@ -215,7 +290,9 @@ spec:
                         This is a label selector which selects the node that should act as
                         egress gateway for the given policy.
                         In case multiple nodes are selected, only the first one in the
-                        lexical ordering over the node names will be used.
+                        lexical ordering over the node names will be used, unless
+                        HighAvailability is set, in which case the selected nodes elect the
+                        active gateway among themselves.
                         This field follows standard label selector semantics.
                       properties:
                         matchExpressions:
@@ -273,6 +350,13 @@ spec:
                   required:
                   - nodeSelector
                   type: object
+                  x-kubernetes-validations:
+                  - message: highAvailability requires egressIP to be set
+                    rule: '!has(self.highAvailability) || (has(self.egressIP) && self.egressIP.size()
+                      > 0)'
+                  - message: highAvailability can't be combined with interface
+                    rule: '!has(self.highAvailability) || !has(self.interface) ||
+                      self.interface.size() == 0'
                 maxItems: 64
                 type: array
               excludedCIDRs:
