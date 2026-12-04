@@ -634,6 +634,92 @@ func TestNodeAddressHostDevice(t *testing.T) {
 	}
 }
 
+// TestNodeAddressEgressGatewayHADevice checks that the addresses of the device
+// holding the egress IPs of highly available egress gateways are node
+// addresses, but that they are never picked as primary, NodePort or fallback
+// addresses, as they move between the nodes.
+func TestNodeAddressEgressGatewayHADevice(t *testing.T) {
+	t.Parallel()
+
+	for _, cidrs := range []string{"", "192.0.2.0/24,2001:db8::/64"} {
+		t.Run("nodeport-addresses="+cidrs, func(t *testing.T) {
+			db, devices, nodeAddrs, _ := fixture(t, defaults.AddressScopeMax, func(h *hive.Hive) {
+				h.Viper().Set("nodeport-addresses", cidrs)
+			})
+
+			txn := db.WriteTxn(devices)
+			_, watch := nodeAddrs.AllWatch(txn)
+
+			// The device is not selected, but used nevertheless as all the
+			// devices of its type.
+			devices.Insert(txn, &Device{
+				Index: 1,
+				Name:  defaults.EgressGatewayHADevice,
+				Type:  "dummy",
+				Flags: net.FlagUp,
+				Addrs: []DeviceAddress{
+					{Addr: netip.MustParseAddr("192.0.2.100"), Scope: RT_SCOPE_UNIVERSE, Deprecated: true},
+					{Addr: netip.MustParseAddr("1.1.1.1"), Scope: RT_SCOPE_UNIVERSE, Deprecated: true},
+					{Addr: netip.MustParseAddr("2001:db8::100"), Scope: RT_SCOPE_UNIVERSE, Deprecated: true},
+				},
+				Selected: false,
+			})
+
+			txn.Commit()
+			<-watch // wait for propagation
+
+			addrs := statedb.Collect(nodeAddrs.All(db.ReadTxn()))
+
+			if assert.Len(t, addrs, 3) {
+				for _, addr := range addrs {
+					assert.Equal(t, defaults.EgressGatewayHADevice, addr.DeviceName, "unexpected device of %s", addr.Addr)
+					assert.False(t, addr.Primary, "%s is a primary address", addr.Addr)
+					assert.False(t, addr.NodePort, "%s is a NodePort address", addr.Addr)
+				}
+			}
+
+			// The addresses of other devices are not affected.
+			txn = db.WriteTxn(devices)
+			_, watch = nodeAddrs.AllWatch(txn)
+
+			devices.Insert(txn, &Device{
+				Index: 2,
+				Name:  "test",
+				Flags: net.FlagUp,
+				Addrs: []DeviceAddress{
+					{Addr: netip.MustParseAddr("192.0.2.1"), Scope: RT_SCOPE_UNIVERSE},
+					{Addr: netip.MustParseAddr("2001:db8::1"), Scope: RT_SCOPE_UNIVERSE},
+				},
+				Selected: true,
+			})
+
+			txn.Commit()
+			<-watch // wait for propagation
+
+			got := []string{}
+			for addr := range nodeAddrs.All(db.ReadTxn()) {
+				s := addr.Addr.String() + "@" + addr.DeviceName
+				if addr.Primary {
+					s += " primary"
+				}
+				if addr.NodePort {
+					s += " nodeport"
+				}
+				got = append(got, s)
+			}
+			assert.ElementsMatch(t, []string{
+				"192.0.2.100@" + defaults.EgressGatewayHADevice,
+				"1.1.1.1@" + defaults.EgressGatewayHADevice,
+				"2001:db8::100@" + defaults.EgressGatewayHADevice,
+				"192.0.2.1@test primary nodeport",
+				"2001:db8::1@test primary nodeport",
+				"192.0.2.1@* primary",
+				"2001:db8::1@* primary",
+			}, got)
+		})
+	}
+}
+
 // TestNodeAddressLoopback tests that non-loopback addresses from the loopback
 // device are always taken, regardless of whether the lo device gets selected or not.
 // This allows assigning VIPs to the loopback device and make Cilium consider them
