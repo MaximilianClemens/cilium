@@ -84,6 +84,41 @@ db/delete egress-gateways gateway-red-active.yaml
 gobgp/routes -o routes.actual
 * cmp gobgp-routes-empty.expected routes.actual
 
+# The local node is the active gateway of the first policy, which is now
+# selected by a second advertisement as well.
+k8s/add bgp-advertisement-red-by-name.yaml
+db/insert egress-gateways gateway-red-active.yaml
+
+# Validate that the egress IP is advertised with the attributes of both
+# advertisements
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-red-merged.expected routes.actual
+
+# The second advertisement is removed.
+k8s/delete bgp-advertisement-red-by-name.yaml
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-red.expected routes.actual
+
+# An advertisement is added whose selector passes the validation of the API
+# server, but can't be evaluated.
+k8s/add bgp-advertisement-invalid.yaml
+
+# Another node takes over the first policy.
+db/insert egress-gateways gateway-red-standby.yaml
+
+# Validate that the egress IP is withdrawn in spite of the invalid
+# advertisement: the other node is advertising it by now.
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-empty.expected routes.actual
+
+# The local node takes over again.
+db/insert egress-gateways gateway-red-active.yaml
+
+# Validate that the egress IP is advertised: the invalid advertisement does
+# not affect the other ones.
+gobgp/routes -o routes.actual
+* cmp gobgp-routes-red.expected routes.actual
+
 #####
 
 -- gobgp-server.toml --
@@ -190,6 +225,39 @@ spec:
       communities:
         standard: [ "65001:100" ]
 
+-- bgp-advertisement-red-by-name.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumBGPAdvertisement
+metadata:
+  name: egress-gateways-by-name
+  labels:
+    advertise: egress
+spec:
+  advertisements:
+  - advertisementType: EgressGateway
+    selector:
+      matchLabels:
+        io.cilium.egressgatewaypolicy.name: red
+    attributes:
+      communities:
+        standard: [ "65001:300" ]
+
+-- bgp-advertisement-invalid.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumBGPAdvertisement
+metadata:
+  name: egress-gateways-invalid
+  labels:
+    advertise: egress
+spec:
+  advertisements:
+  - advertisementType: EgressGateway
+    selector:
+      matchExpressions:
+      - key: egress
+        operator: In
+        values: []
+
 -- gateway-red-standby.yaml --
 policyname: red
 index: 0
@@ -266,6 +334,9 @@ Prefix   NextHop   Attrs
 -- gobgp-routes-red.expected --
 Prefix          NextHop       Attrs
 192.0.2.10/32   10.99.9.102   [{Origin: i} {AsPath: 65001} {Nexthop: 10.99.9.102} {Communities: 65001:100}]
+-- gobgp-routes-red-merged.expected --
+Prefix          NextHop       Attrs
+192.0.2.10/32   10.99.9.102   [{Origin: i} {AsPath: 65001} {Nexthop: 10.99.9.102} {Communities: 65001:100, 65001:300}]
 -- gobgp-routes-blue.expected --
 Prefix          NextHop       Attrs
 192.0.2.20/32   10.99.9.102   [{Origin: i} {AsPath: 65001} {Nexthop: 10.99.9.102} {Communities: 65001:200}]
